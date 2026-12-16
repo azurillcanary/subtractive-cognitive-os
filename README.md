@@ -22,6 +22,8 @@
 ## 検証実績（ローカル 16GB VRAM 実測）
 
 - **アーキテクチャ**：モデル非依存・純 CPU Ring 0 制御（外部必須パッケージ 0）
+- **対応ハードウェア**：OS本体に GPU 依存コードがないため、**NVIDIA（CUDA）・AMD（ROCm / Vulkan）・Apple Silicon（Metal）・CPU のみ** のいずれの環境でも動作します（推論エンジン側の対応に準拠）
+- **実測時の検証環境**：Windows / VRAM 16GB クラス GPU（AMD）/ Python 3.12 / `llama.cpp`（コンシューマー向け 16GB 環境での実測値であり、大型サーバー GPU は不要）
 - **対応バックエンド**：`llama_cpp`（デフォルト・企業標準）/ `ollama` / `lmstudio` / `openai`（互換 API）/ `yasakani`
 
 ### 1. 標準構成実測：`llama.cpp` Stage 1 5科目ベンチ（同梱 `bench/bench_stage1_ltm.py`）
@@ -55,11 +57,18 @@
 
 ### 起動手順
 
-1. `llama-server` を起動しておきます（例：`llama-server -m your-model.gguf --port 8080 -ngl 99 -c 16384 --slots -np 1 --slot-save-path ./kv_cache`）。
-2. 本リポジトリ直下でランチャーを実行します。
+1. 本リポジトリを取得してフォルダへ移動します（ZIP ダウンロードでも可）。
+   ```bash
+   git clone [https://github.com/azurillcanary/subtractive-cognitive-os.git](https://github.com/azurillcanary/subtractive-cognitive-os.git)
+   cd subtractive-cognitive-os
+   ```
+2. `llama-server` を起動しておきます（例：`llama-server -m your-model.gguf --port 8080 -ngl 99 -c 16384 --slots -np 1 --slot-save-path ./kv_cache`）。
+3. リポジトリ直下でランチャーを実行します。
    - **Windows**：`run_llama.bat`
-   - **Linux / macOS**：`./run_llama.sh`
-3. ブラウザで `http://127.0.0.1:8090` にアクセスして対話を開始します。
+   - **Linux / macOS**：`bash run_llama.sh`
+4. ブラウザで `http://127.0.0.1:8090` にアクセスして対話を開始します。
+
+> **Ollama / LM Studio 等で使う場合**：環境変数 `ENGINE_BACKEND`（`ollama` / `lmstudio` / `openai`）と `ENGINE_URL`（例：`http://127.0.0.1:1234`）を指定して `python controller.py` を起動するとそのまま接続できます。
 
 PDF ファイルの読み込みを使いたい場合のみ、`requirements-optional.txt` を参考に任意パッケージを導入してください。
 
