@@ -1,0 +1,11 @@
+# 減算認知OS（Subtractive Cognitive OS）
+# コア本体は Python 3 標準ライブラリのみで動作します（必須の外部依存はありません）。
+# 以下は PDF 読み込みや一部環境の SSL 証明書補強を使いたい場合のみ任意でインストールしてください。
+
+# PDFテキスト抽出（いずれか1つで可）
+# pymupdf
+# pdfplumber
+# pdfminer.six
+
+# SSL証明書バンドル補強（任意）
+# certifi

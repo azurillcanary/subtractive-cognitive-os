@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.bak
+.env
+.venv/
+venv/
+memory/
+inbox/
+kv_cache/
+steer/
+models/
+engine/
+bench/bench_*.json
+bench/lme_ja_cache/
