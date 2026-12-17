@@ -59,6 +59,18 @@
 
 ### 起動手順
 
+#### 最短ワンクリック起動（推奨モデル自動取得）
+
+推奨モデル（`lmstudio-community/gemma-4-12B-it-QAT-GGUF:Q4_0`）を初回起動時に自動でダウンロードし、`llama-server` と本 OS を一括起動します（すでに `models/` に `.gguf` を置いている場合や、8080 番でサーバー起動済みの場合はそちらを自動利用します）。
+
+- **Windows**：`減算OSを起動.bat` をダブルクリック（またはコマンドプロンプトで `減算OSを起動.bat`）
+- **Linux / macOS**：`bash start_all.sh`
+- 別モデルを使いたい場合：環境変数 `HF_MODEL`（例：`set HF_MODEL=owner/repo:Q4_K_M`）を指定して起動
+
+> ※モデル本体（数 GB）は GitHub のファイルサイズ制限および Gemma 利用規約（Gemma Terms of Use）のためリポジトリへ直接同梱せず、初回起動時に Hugging Face から自動取得する方式としています。
+
+#### 手動で個別に起動する場合
+
 1. 本リポジトリを取得してフォルダへ移動します（ZIP ダウンロードでも可）。
    ```bash
    git clone [https://github.com/azurillcanary/subtractive-cognitive-os.git](https://github.com/azurillcanary/subtractive-cognitive-os.git)

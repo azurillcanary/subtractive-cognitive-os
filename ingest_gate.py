@@ -47,6 +47,11 @@ RESEARCH_REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+EN_EVIDENCE_CAVEAT_RE = re.compile(
+    r"\b(?:unverified|unconfirmed|not\s+yet\s+verified|preliminary|tentative|unproven)\b",
+    re.IGNORECASE,
+)
+
 _RT = None
 
 
@@ -667,12 +672,23 @@ def validate_research_summary(raw_summary, question_text, evidence_chunks, rt=No
     if not (RESEARCH_SUMMARY_MIN_LEN <= len(txt) <= RESEARCH_SUMMARY_MAX_LEN):
         return False, txt, f"文字数範囲外({len(txt)}字 / 許容{RESEARCH_SUMMARY_MIN_LEN}〜{RESEARCH_SUMMARY_MAX_LEN}字)"
 
+    # 括弧分離された留保は主文へ縫い込んでから検証する
+    txt = ring0.stitch_caveat_into_clause(txt)
+
     ev_texts = [f"{c.get('doc_title', '')} {c.get('heading', '')} {c.get('text', '')}" for c in evidence_chunks]
+    ev_joined = "\n".join(ev_texts)
     en_mode = r.is_english_dominant(" ".join(ev_texts))
-    allowed_corpus = question_text + "\n" + "\n".join(ev_texts)
+    allowed_corpus = question_text + "\n" + ev_joined
     drifts = r.detect_drift_terms(txt, allowed_corpus, english_source_mode=en_mode)
     if drifts:
         return False, txt, f"厳格脱線検知({', '.join(drifts[:3])})"
+
+    # 留保剥がれ検問: 根拠原文に未確認・暫定・仮説・条件付きがあるのに主文が断定化していたら物理拒否
+    ev_caveats = ring0.extract_caveat_markers(ev_joined, include_question=False)
+    if not ev_caveats and EN_EVIDENCE_CAVEAT_RE.search(ev_joined):
+        ev_caveats = EN_EVIDENCE_CAVEAT_RE.findall(ev_joined)[:2]
+    if ev_caveats and not ring0.CAVEAT_WORDS_RE.search(ring0.strip_detached_parens(txt)):
+        return False, txt, f"留保剥がれ検知({','.join(ev_caveats[:3])}が断定文へ丸め込まれた)"
 
     if not txt.endswith("。"):
         txt += "。"
@@ -715,6 +731,7 @@ def run_gate2_and_gate3(question_text, evidence_chunks, rt=None):
 def _build_quarantined_item(summary, source_label, ev_chunks, prefix="【自律解消】", rt=None):
     r = _rt(rt)
     now_iso = datetime.now().isoformat(timespec="seconds")
+    summary = ring0.stitch_caveat_into_clause(summary)
     pend_cond = f"出典:{source_label}"
     claim_txt = f"{prefix}{summary}" if prefix else summary
     pend_text = f"{claim_txt}（条件: {pend_cond}）"
@@ -737,7 +754,8 @@ def _build_quarantined_item(summary, source_label, ev_chunks, prefix="【自律�
         "source_ref": sref,
     }, default_status="quarantined", default_source_ref=sref, default_scope="base")
     item.update(r._inspect_pending_conditions(item))
-    if not (item.get("compression_meta") or {}).get("weasel_words"):
+    cmeta = item.get("compression_meta") or {}
+    if not cmeta.get("weasel_words") and not cmeta.get("red_flags"):
         item["cond_status"] = "ok"
         item["cond_note"] = f"3重ゲート検品OK（{source_label[:24]}）"
     return item

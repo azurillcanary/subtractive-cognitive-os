@@ -106,7 +106,7 @@ def _atomic_write_json(path, obj):
 
 
 _CONCURRENT_EXT_KEYS = (
-    "pinned_anchors", "speech_style", "dev_exp_tag",
+    "pinned_anchors", "dev_exp_tag",
     "mitsume_ear_enabled", "daytime_append_only", "ephemeral_sticky_notes",
     "question_attempts", "question_flags", "last_rejected_pending",
 )
@@ -2362,12 +2362,17 @@ def _inspect_pending_conditions(item, state=None):
     cmeta["compressed"] = True
     cmeta["red_flags"] = phys["red_flags"]
     cmeta["dropped_tokens"] = phys["dropped_tokens"]
+    cmeta["dropped_caveats"] = phys.get("dropped_caveats", [])
     cmeta["weasel_words"] = phys["weasel_words"]
 
     if sc == "user" or dom == "memory":
         if is_spec:
             return {"cond_status": "speculation", "cond_note": "推測フラグ（対話文脈）"}
-        if phys["weasel_words"]:
+        if (
+            "FLAG_CAVEAT_DROP" in phys["red_flags"]
+            or "FLAG_COND_DROP" in phys["red_flags"]
+            or phys["weasel_words"]
+        ):
             return {"cond_status": "needs_condition", "cond_note": phys["cond_note"]}
         return {"cond_status": "ok", "cond_note": "対話文脈（ユーザー領域・CPU物理検品OK）"}
 
@@ -2898,8 +2903,7 @@ def get_ui_state_payload(st):
     _lrp = st.get("last_rejected_pending")
     payload["undo_pending_count"] = len((_lrp.get("items") if isinstance(_lrp, dict) else None) or [])
     payload["governor"] = dict(ring0.ensure_governor_state(st))
-    _sp_ui, _sn_ui = ring0.ensure_speech_and_self_name_state(st)
-    payload["speech_style"] = _sp_ui
+    _, _sn_ui = ring0.ensure_speech_and_self_name_state(st)
     payload["self_name_state"] = dict(_sn_ui)
     payload["affection_axis"] = dict(ring0.ensure_affection_state(st))
     payload["affection_triad"] = ring0.compute_affection_triad(st)
@@ -3025,16 +3029,16 @@ def build_intero_layered(
         ephemeral_blocks.append(bookmark_block)
     if related_q and gear_num != 1:
         ephemeral_blocks.append(f"[関連する持ち帰り疑問 Q{related_q['q_num']}: {related_q['text']}]")
-    if gap_mirror_block:
-        ephemeral_blocks.append(gap_mirror_block)
+    # Ver.10.7b: gap_mirror_block は末尾近接効果のため発話直後([今の質感:]の直前)へ隣接配置する
+    _ = gap_mirror_block
 
     p_str = ("\n\n" + "\n\n".join(persistent_blocks)) if persistent_blocks else ""
     e_str = ("\n\n" + "\n\n".join(ephemeral_blocks)) if ephemeral_blocks else ""
     return "", p_str, e_str
 
 
-def build_ephemeral_valve(st, gear_num=2):
-    """Ring 0 -> Ring 3 一方通行バルブ（SYS:0完全統一・平常時0文字・非常発火時最大2行）"""
+def build_ephemeral_valve(st, gear_num=2, has_gap_mirror=False):
+    """Ring 0 -> Ring 3 精神的オノマトペ質感バルブ（SYS:0完全統一・平常時0文字・発火時最大2レバー）"""
     ic = get_identity_cfg(st)
     cur_turn = int(st.get("turn_counter", 0) or 0)
     sn_cue, sn_cliff = ring0.consume_self_name_cue(
@@ -3046,17 +3050,31 @@ def build_ephemeral_valve(st, gear_num=2):
     _gov = st.get("governor") or {}
     _raw_entries = _gov.get("last_valve_entries") or []
     base_lines = ring0.filter_emergency_valve_lines(_raw_entries)
-    valve_lines = ([sn_cue] + base_lines) if sn_cue else base_lines
-    _has_b1_entry = any(isinstance(x, (tuple, list)) and len(x) >= 1 and str(x[0]) == "B1" for x in _raw_entries)
-    vpin = "" if _has_b1_entry else (st.get("min_b1_state") or {}).get("volatile_pin", "")
+    valve_lines = []
+    if has_gap_mirror:
+        # Ver.10.8 調停ルール: 青(安全・停止) > 赤(推進・調律) — 空白シャッター時は単独停止
+        valve_lines = ["ぴしっと青く口が閉じる"]
+        vpin = ""
+    else:
+        if sn_cue and sn_cue not in valve_lines:
+            valve_lines.append(sn_cue)
+        for ln in base_lines:
+            if ln and ln not in valve_lines:
+                valve_lines.append(ln)
+        _has_b1_entry = any(isinstance(x, (tuple, list)) and len(x) >= 1 and str(x[0]) == "B1" for x in _raw_entries)
+        vpin = "" if _has_b1_entry else (st.get("min_b1_state") or {}).get("volatile_pin", "")
     text = ring0.build_ring3_valve_block(valve_lines, gear_num=gear_num, volatile_pin=vpin)
     if not text:
         return "", "none", "", sn_cliff
-    requested_compact = " / ".join(
-        [str(x).strip() for x in valve_lines[:2] if str(x).strip()]
-        + ([vpin] if (vpin and gear_num != 1 and len(valve_lines) < 2) else [])
-    )
-    return text, "user_tag_fallback", requested_compact, sn_cliff
+    compact_list = []
+    for x in valve_lines[:2]:
+        sx = str(x).strip()
+        if sx and sx not in compact_list:
+            compact_list.append(sx)
+    if vpin and gear_num != 1 and len(compact_list) < 2 and vpin not in compact_list:
+        compact_list.append(vpin)
+    requested_compact = " / ".join(compact_list)
+    return text, "texture_cue", requested_compact, sn_cliff
 
 
 # ==============================================================================
@@ -3078,12 +3096,144 @@ def post_json(url, payload, timeout=300):
         return json.loads(raw) if raw.strip() else {}
 
 
-def _trim_loop_tail(txt):
+def _extract_clean_prompt_len(msgs):
+    """出力予算の比例算出用に、最終ユーザー発話からシステム注記タグを除いた実質文字数を返す"""
+    if not msgs:
+        return 0
+    raw = msgs[-1].get("content", "")
+    if isinstance(raw, list):
+        parts = [str(p.get("text", "")) for p in raw if isinstance(p, dict) and p.get("type") == "text"]
+        raw = "\n".join(parts)
+    lines = [ln.strip() for ln in str(raw or "").splitlines() if ln.strip() and not ln.strip().startswith(("[", "<", "・"))]
+    return len("".join(lines)) if lines else len(str(raw or ""))
+
+
+def _resolve_output_budget(msgs, mode="normal", gear_num=None, solo=False, raw_max_tok=None):
+    """ギアと入力量に比例した出力予算を返す（ENGINE_MAX_TOKENS=0 で無制限復帰可）"""
+    if raw_max_tok is not None and int(raw_max_tok) > 0:
+        return int(raw_max_tok)
+    env_mt = os.environ.get("ENGINE_MAX_TOKENS", "").strip()
+    if env_mt:
+        try:
+            v = int(env_mt)
+            return None if v <= 0 else v
+        except ValueError:
+            pass
+    if mode == "verify":
+        return 180
+    if mode != "normal":
+        return 768
+    if gear_num == 1:
+        return 256
+    ulen = _extract_clean_prompt_len(msgs)
+    if solo or ulen >= 400:
+        return 1024
+    if ulen >= 120:
+        return 640
+    return 384
+
+
+def post_chat_stream(url, payload, mode="normal", use_breaker=True, timeout=300):
+    """
+    SSEストリーミング受信しつつ、Ring 0 構造ブレーカーが発火した瞬間にHTTP接続を切断する。
+    非ストリーム応答や stream_options 非対応バックエンドには自動でフォールバックする。
+    """
+    hdrs = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if ENGINE_API_KEY:
+        hdrs["Authorization"] = f"Bearer {ENGINE_API_KEY}"
+
+    def _open_stream(pl_obj):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(pl_obj, ensure_ascii=False).encode("utf-8"),
+            headers=hdrs,
+            method="POST",
+        )
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    pl_stream = dict(payload)
+    pl_stream["stream"] = True
+    if ENGINE_BACKEND in ("lmstudio", "llama_cpp", "openai", "ollama"):
+        pl_stream["stream_options"] = {"include_usage": True}
+
+    try:
+        resp = _open_stream(pl_stream)
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 422) and "stream_options" in pl_stream:
+            pl_retry = dict(pl_stream)
+            pl_retry.pop("stream_options", None)
+            try:
+                resp = _open_stream(pl_retry)
+            except urllib.error.HTTPError:
+                pl_plain = dict(payload)
+                pl_plain["stream"] = False
+                res = post_json(url, pl_plain, timeout=timeout)
+                m = (res.get("choices") or [{}])[0].get("message") or {}
+                raw_txt = m.get("content") or ""
+                return str(raw_txt), dict(res.get("usage") or {}), dict(res.get("timings") or {}), ""
+        else:
+            raise
+
+    acc_content = []
+    acc_reason = []
+    usage = {}
+    timings = {}
+    breaker_reason = ""
+
+    with resp as r:
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "text/event-stream" not in ctype:
+            raw = r.read().decode("utf-8", errors="replace")
+            res = json.loads(raw) if raw.strip() else {}
+            m = (res.get("choices") or [{}])[0].get("message") or {}
+            raw_txt = m.get("content") or ""
+            return str(raw_txt), dict(res.get("usage") or {}), dict(res.get("timings") or {}), ""
+
+        for raw_line in r:
+            ln = raw_line.decode("utf-8", errors="replace").strip()
+            if not ln or not ln.startswith("data:"):
+                continue
+            data_str = ln[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                obj = json.loads(data_str)
+            except Exception:
+                continue
+            if isinstance(obj.get("usage"), dict):
+                usage.update(obj["usage"])
+            if isinstance(obj.get("timings"), dict):
+                timings.update(obj["timings"])
+            choices = obj.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                delta = choices[0].get("delta") or choices[0].get("message") or {}
+                c_piece = delta.get("content")
+                r_piece = delta.get("reasoning_content")
+                if c_piece:
+                    acc_content.append(str(c_piece))
+                elif r_piece:
+                    acc_reason.append(str(r_piece))
+
+            if use_breaker and acc_content:
+                cur_txt = "".join(acc_content)
+                if len(cur_txt) >= 16:
+                    cut_pos, reason = ring0.detect_structural_collapse(cur_txt, mode=mode)
+                    if cut_pos is not None and cut_pos > 0:
+                        acc_content = [cur_txt[:cut_pos].rstrip()]
+                        breaker_reason = reason
+                        break
+
+    final_txt = "".join(acc_content)
+    return final_txt, usage, timings, breaker_reason
+
+
+def _trim_loop_tail(txt, mode="normal"):
     cut_markers = [
         "[内受容の揺らぎ:",
         "[内部指針:",
         "[内側の手触り",
         "[一時焦点:",
+        "[今の質感:",
         "<stance>",
         "<mood>",
         "[自分:",
@@ -3133,9 +3283,9 @@ def _trim_loop_tail(txt):
                 break
             seen_non_empty.append(sln)
         kept_raw.append(rln)
-    if not loop_cut and cut_pos == len(txt):
-        return txt
-    return "".join(kept_raw).strip()
+    out_txt = txt if (not loop_cut and cut_pos == len(txt)) else "".join(kept_raw).strip()
+    out_txt, _ = ring0.trim_structural_collapse(out_txt, mode=mode)
+    return out_txt
 
 
 # CAST_PER_STEER_METER_V1
@@ -3498,9 +3648,9 @@ def _format_engine_kv_info(tm):
     return f"{eng_lbl} ({LLAMA_URL}) / 入力:{pt}{kv_s} 生成:{ct}{rt_s}{tps_s}{cm}{pf_s}"
 
 
-def _build_chat_payload(msgs, temp, top_p, max_tok=None, use_slot=True, stop=None, lane="chat"):
-    """Ver.9.4 バックエンド別ペイロード構築（max_tok=None時はmax_tokens自体を送らず出力無制限）"""
-    stop_4 = list(stop or ["<stance>", "[自分:", "[手元の資料メモ", "<mood>"])[:4]
+def _build_chat_payload(msgs, temp, top_p, max_tok=None, use_slot=True, stop=None, lane="chat", grammar=None):
+    """Ver.10.9 バックエンド別ペイロード構築（GBNF grammar対応・max_tok=None時は出力無制限）"""
+    stop_4 = list(stop or ["[今の質感:", "[自分:", "[相手:", "\nHuman:"])[:4]
     pl = {
         "model": ENGINE_MODEL,
         "messages": msgs,
@@ -3522,20 +3672,31 @@ def _build_chat_payload(msgs, temp, top_p, max_tok=None, use_slot=True, stop=Non
     elif ENGINE_BACKEND == "llama_cpp":
         is_chat = (lane == "chat") and bool(use_slot)
         pl["cache_prompt"] = is_chat
-        pl["repeat_penalty"] = 1.15
-        pl["chat_template_kwargs"] = {"enable_thinking": _en_think}
+        pl["repeat_penalty"] = float(os.environ.get("ENGINE_REPEAT_PENALTY", "1.0"))
+        _tk_raw = os.environ.get("ENGINE_TOP_K", "64").strip()
+        if _tk_raw.isdigit() and int(_tk_raw) > 0:
+            pl["top_k"] = int(_tk_raw)
+        if _en_think:
+            pl["chat_template_kwargs"] = {"enable_thinking": True}
+        else:
+            pl["reasoning_effort"] = "none"
         if is_chat and LLAMA_CHAT_SLOT is not None:
             pl["id_slot"] = LLAMA_CHAT_SLOT
         elif (not is_chat) and LLAMA_BG_SLOT is not None:
             pl["id_slot"] = LLAMA_BG_SLOT
+    if grammar and ENGINE_BACKEND in ("llama_cpp", "yasakani"):
+        pl["grammar"] = str(grammar)
     # openai / lmstudio / ollama は純粋 OpenAI 互換フィールドのみ送信（400エラー防止）
     return pl
 
 
-def call_llm(msgs, samp, use_slot=True, mode="normal", solo=False):
+def call_llm(msgs, samp, use_slot=True, mode="normal", solo=False, gear_num=None, use_breaker=True, grammar=None):
     lane = "chat" if (mode == "normal" and use_slot) else "bg"
     raw_mt = samp.get("max_tokens")
-    max_tok = int(raw_mt) if (raw_mt is not None and int(raw_mt) > 0) else None
+    if use_breaker:
+        max_tok = _resolve_output_budget(msgs, mode=mode, gear_num=gear_num, solo=solo, raw_max_tok=raw_mt)
+    else:
+        max_tok = int(raw_mt) if (raw_mt is not None and int(raw_mt) > 0) else None
     if mode == "normal":
         temp = min(float(samp["temperature"]), 0.84)
     else:
@@ -3551,28 +3712,43 @@ def call_llm(msgs, samp, use_slot=True, mode="normal", solo=False):
             else:
                 msgs.insert(0, {"role": "system", "content": _jp_guard.strip()})
 
-    pl = _build_chat_payload(msgs, temp=temp, top_p=float(samp["top_p"]), max_tok=max_tok, use_slot=use_slot, lane=lane)
+    pl = _build_chat_payload(msgs, temp=temp, top_p=float(samp["top_p"]), max_tok=max_tok, use_slot=use_slot, lane=lane, grammar=grammar)
+
+    _stream_env = os.environ.get("ENGINE_STREAM", "").strip()
+    _use_stream = bool(use_breaker) and (not grammar) and (
+        (_stream_env == "1") or (_stream_env != "0" and ENGINE_BACKEND != "yasakani")
+    )
 
     _cast_stats = None
     _poll_cast = (ENGINE_BACKEND == "yasakani" and mode == "normal" and os.environ.get("YASAKANI_CAST_METER", "0").strip() == "1")
+    _breaker_reason = ""
     _t_infer0 = time.perf_counter()
     with acquire_llm_slot(lane=lane, solo=solo):
         if _poll_cast:
             _fetch_yasakani_health("?reset_cast=1")
-        res = post_json(f"{LLAMA_URL}/v1/chat/completions", pl)
+        if _use_stream:
+            txt, _usage, _timings, _breaker_reason = post_chat_stream(
+                f"{LLAMA_URL}/v1/chat/completions", pl, mode=mode, use_breaker=True
+            )
+            meta = dict(_usage)
+            meta.update(_timings)
+        else:
+            res = post_json(f"{LLAMA_URL}/v1/chat/completions", pl)
+            m = res["choices"][0]["message"]
+            raw_txt = m.get("content") or ""
+            txt = str(raw_txt)
+            meta = dict(res.get("usage") or {})
+            if isinstance(res.get("timings"), dict):
+                meta.update(res.get("timings"))
         if _poll_cast:
             _h = _fetch_yasakani_health()
             if isinstance(_h, dict) and int(_h.get("cast_total", 0) or 0) > 0:
                 _cast_stats = {"fired": int(_h.get("cast_fired", 0)), "total": int(_h.get("cast_total", 0)), "per": _h.get("cast_per_steer") or []}
     _infer_sec = max(0.001, round(time.perf_counter() - _t_infer0, 3))
 
-    m = res["choices"][0]["message"]
-    raw_txt = m.get("content") if (m.get("content") is not None and m.get("content") != "") else (m.get("reasoning_content") or "")
-    txt = str(raw_txt)
-    meta = dict(res.get("usage") or {})
-    if isinstance(res.get("timings"), dict):
-        meta.update(res.get("timings"))
     meta["infer_sec"] = _infer_sec
+    if _breaker_reason:
+        meta["breaker_cut"] = _breaker_reason
     _eng_tps = meta.get("predicted_per_second")
     _comp_tok = meta.get("completion_tokens", meta.get("predicted_n"))
     if isinstance(_eng_tps, (int, float)) and _eng_tps > 0:
@@ -3583,7 +3759,9 @@ def call_llm(msgs, samp, use_slot=True, mode="normal", solo=False):
         meta["cast_stats"] = _cast_stats
         _cm_line = _format_cast_meter(_cast_stats)
         if _cm_line: print(f"[CAST計器]{_cm_line}", flush=True)
-    return _trim_loop_tail(txt), meta
+    if use_breaker:
+        return _trim_loop_tail(txt, mode=mode), meta
+    return txt, meta
 
 
 # VER91_ONEPASS_HIGH_SPEED_GEAR
@@ -3733,7 +3911,7 @@ DEV_HTML_PAGE = r"""<!doctype html>
         <div class="kpi"><div class="kpi-lbl">平均 tok/s</div><div class="kpi-val" id="k_tps">-</div></div>
         <div class="kpi"><div class="kpi-lbl">B1位相</div><div class="kpi-val" id="k_b1">-</div></div>
         <div class="kpi"><div class="kpi-lbl">疲労 / 飛出</div><div class="kpi-val" id="k_fat">-</div></div>
-        <div class="kpi"><div class="kpi-lbl">構え / 口調</div><div class="kpi-val" id="k_rel">-</div></div>
+        <div class="kpi"><div class="kpi-lbl">構え</div><div class="kpi-val" id="k_rel">-</div></div>
         <div class="kpi"><div class="kpi-lbl">平均応答秒</div><div class="kpi-val" id="k_sec">-</div></div>
       </div>
     </div>
@@ -3741,7 +3919,7 @@ DEV_HTML_PAGE = r"""<!doctype html>
   <div class="tbl-wrap">
     <table>
       <thead>
-        <tr><th>#</th><th>時刻</th><th>実験タグ</th><th>Gear / 速度</th><th>KV / 記憶</th><th>物理軸イベント</th><th>構え / 口調</th><th>飛出 / 空白</th><th>バルブ / 漏洩</th><th>発話 → 返答抜粋</th></tr>
+        <tr><th>#</th><th>時刻</th><th>実験タグ</th><th>Gear / 速度</th><th>KV / 記憶</th><th>物理軸イベント</th><th>構え</th><th>飛出 / 空白</th><th>バルブ / 漏洩</th><th>発話 → 返答抜粋</th></tr>
       </thead>
       <tbody id="logTbody"><tr><td colspan="10" style="color:#93a3bc;text-align:center;padding:18px;">読み込み中...</td></tr></tbody>
     </table>
@@ -3779,7 +3957,7 @@ async function fetchTelemetry(force=false){
     document.getElementById('k_tps').textContent = tpsRows.length ? `${(tpsRows.reduce((a,x)=>a+Number(x.tok_per_sec),0)/tpsRows.length).toFixed(1)}` : '-';
     document.getElementById('k_b1').textContent = d.b1_phase || 'normal';
     document.getElementById('k_fat').textContent = `${Math.round(Number(d.fatigue ?? 0)*100)}% / ${Number(d.drift ?? 0).toFixed(2)}`;
-    document.getElementById('k_rel').textContent = `${d.affection_mode || '明晰×切磋'} / ${d.speech_style === 'polite' ? '丁寧' : '対等'}`;
+    document.getElementById('k_rel').textContent = `${d.affection_mode || '明晰×切磋'}`;
     document.getElementById('k_sec').textContent = rows.length ? `${(rows.reduce((a,x)=>a+Number(x.sec||0),0)/rows.length).toFixed(2)}s` : '-';
     const tb = document.getElementById('logTbody');
     if(!rows.length){ tb.innerHTML = '<tr><td colspan="10" style="color:#93a3bc;text-align:center;padding:18px;">記録はまだありません。</td></tr>'; return; }
@@ -3798,7 +3976,7 @@ async function fetchTelemetry(force=false){
         <td class="mono">G${esc(x.gear)} / ${Number(x.sec||0).toFixed(2)}s${tpsTxt}</td>
         <td class="mono" style="color:${kvColor};font-weight:700;">${kv}${memInfo}</td>
         <td class="mono">${esc(evTxt)}</td>
-        <td>${esc(x.mood_expr || x.affection_mode || '-')} / ${x.speech_style === 'polite' ? '丁寧' : '対等'}</td>
+        <td>${esc(x.mood_expr || x.affection_mode || '-')}</td>
         <td class="mono">${Number(x.drift_after??0).toFixed(2)} / 飛:${x.drift_count||0}${x.gap_mirror?' 🕳':''}</td>
         <td class="mono" style="color:${leakCnt?'#f87171':(x.abacus_fixed?'#34d399':'#93a3bc')};">${esc(x.valve_delivery||'none')}${x.abacus_fixed?' 🧮':''}${leakCnt?' !'+leakCnt:''}</td>
         <td class="excerpt"><div><b>U:</b> ${esc(x.user_excerpt||'')}</div>${x.reply_excerpt?`<div style="color:#93c5fd;margin-top:2px;"><b>A:</b> ${esc(x.reply_excerpt)}</div>`:''}</td>
@@ -3912,7 +4090,6 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
 
     work["turn_counter"] = int(work.get("turn_counter", 0) or 0) + 1
     work.setdefault("ans", {"fatigue": 0.05})
-    work["ans"]["fatigue"] = clamp(float(work["ans"].get("fatigue", 0.05) or 0.05) + 0.03, 0.0, 1.0)
 
     saccade = {"summary": "Gear1即応のため資料検索スキップ", "prompt_block": ""} if _gear_num == 1 else run_pre_saccade(work, user_text)
     if saccade.get("left"):
@@ -3958,7 +4135,7 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
             _bp_item.update(_inspect_pending_conditions(_bp_item, state=work))
             work.setdefault("pending_memories", []).append(_bp_item)
             _cap_pending_memories(work, max_items=12)
-            _bypass_sys_msg = f"📌 例外バイパス検知（{_bypass_hit['matched_phrase']}）→ 自動昇格せず右パネル「未開封の仮置き」へ留め置きました（手動✓で正式登録）"
+            _bypass_sys_msg = f"📌 例外バイパス検知（{_bypass_hit['matched_phrase']}）→ 裏バッファ（海馬仮置き）へ一時保持しました（睡眠時に自動選別）"
 
     _min_b1 = ring0.evaluate_unified_b1_pre(work, user_text, cur_mode=_cur_mode, turn_no=work["turn_counter"])
     _ask_loop = ring0.detect_ask_loop_attractor(user_text, recent_history=work.get("history"), had_saccade=_cur_has_sac)
@@ -3967,13 +4144,13 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     _frozen_l01 = work.get("session_prefix_l0_l1")
     _just_froze_l01 = False
     if not isinstance(_frozen_l01, list) or not _frozen_l01:
-        _l1_seated, _l1_staging, _total_unplaced = build_session_l1_sections(work, max_seated=6, max_staging=4)
+        _l1_seated, _l1_staging, _total_unplaced = build_session_l1_sections(work, max_seated=6, max_staging=3)
         _frozen_l01 = ring0.build_genesis_l0_messages(
             work,
             l1_memory_lines=_l1_seated,
             include_mood_seed=True,
             l1_staging_lines=_l1_staging,
-            grey_layer_count=_total_unplaced,
+            grey_layer_count=0,
         )
         work["session_prefix_l0_l1"] = _frozen_l01
         work["last_grey_count"] = _total_unplaced
@@ -3986,8 +4163,8 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     _prev_stg_sig = str(work.get("last_staging_sig", "") or "")
     _sync_ev_note = str(work.get("staging_sync_event", "") or "").strip()
     _grey_edge_block = ""
-    if (not _just_froze_l01) and (_cur_stg_sig != _prev_stg_sig):
-        _grey_edge_block = ring0.build_staging_sync_line(work.get("pending_memories"), event_note=_sync_ev_note)
+    # Ver.10.9e: 仮置きは裏バッファ運用へ移行したため会話エッジ同期スタンプを停止
+    _grey_edge_block = ""
     work["last_grey_count"] = _cur_grey_n
     work["last_staging_sig"] = _cur_stg_sig
     work["staging_sync_event"] = ""
@@ -3998,6 +4175,56 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     if _pf and _gear_num != 1 and saccade.get("seen_ptr_hits"):
         saccade = run_pre_saccade(work, user_text)
 
+    # Ver.10.9: 同一KV接頭辞上でLLM自己選択（基準=C / 探求=B / 発想=A）を行い、揮発レンズを送信先頭のみ注入
+    _aff_pre = ring0.ensure_affection_state(work)
+    _prev_stance_mode = _aff_pre.get("mode", "base")
+    _manual_override = bool(_aff_pre.pop("manual_override_once", False))
+    _ephemeral_sticky_pre = bool(work.get("ephemeral_sticky_notes", False))
+    _append_only_pre = bool(work.get("daytime_append_only", True))
+    _fc_pre = work.get("photon_folded_chunks") or []
+    _fi_pre = int(work.get("photon_fold_idx", 0) or 0) if _fc_pre else 0
+    _fm_pre = _build_photon_chunk_messages(_fc_pre) if _fc_pre else []
+    _hist_msgs_pre = []
+    for _h0 in work["history"][_fi_pre:]:
+        if _h0.get("role") == "user" and _ephemeral_sticky_pre:
+            _hc0 = _h0.get("persistent_content", _h0.get("display", _h0["content"]))
+        elif _append_only_pre:
+            _hc0 = _h0.get("content", _h0.get("display", ""))
+        else:
+            _hc0 = _h0.get("display", _h0["content"])
+        _hist_msgs_pre.append({"role": _h0["role"], "content": _hc0})
+    _prefix_msgs_pre = list(_frozen_l01) + _fm_pre + _hist_msgs_pre
+
+    _auto_stance_on = (
+        (not _manual_override)
+        and (not bool(str(image_base64 or "").strip()))
+        and (_gear_num != 1)
+        and (ENGINE_BACKEND in ("llama_cpp", "yasakani"))
+        and (os.environ.get("ENGINE_AUTO_STANCE", "1").strip() != "0")
+        and bool(str(user_text or "").strip())
+    )
+    _stance_switched = _manual_override
+    if _auto_stance_on:
+        try:
+            _pick_q = (user_text or "").strip()
+            _pick_msgs = _prefix_msgs_pre + [{"role": "user", "content": f"{_pick_q}\n\n{ring0.SELF_PICK_TAIL}"}]
+            _raw_pick, _ = call_llm(
+                _pick_msgs,
+                {"temperature": 0.0, "top_p": 1.0, "max_tokens": 4},
+                use_slot=True,
+                mode="normal",
+                solo=False,
+                gear_num=1,
+                use_breaker=False,
+                grammar=ring0.SELF_PICK_GRAMMAR,
+            )
+            _picked_mode = {"基準": "base", "探求": "explore", "発想": "ideate"}.get(str(_raw_pick or "").strip(), "")
+            if _picked_mode:
+                _stance_switched = (_picked_mode != _prev_stance_mode)
+                ring0.set_affection_mode(work, mode=_picked_mode)
+        except Exception as _pick_err:
+            print(f"[AUTO-STANCE] skip: {_pick_err}", flush=True)
+
     _mood_rt = ring0.resolve_style_breath_and_edge(
         work,
         turn_mode=_cur_mode,
@@ -4005,6 +4232,11 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         user_text=user_text,
         turn_no=work["turn_counter"],
         advance_edge=True,
+    )
+    _ephemeral_lens_block = ring0.build_ephemeral_lens_block(
+        work,
+        mode=ring0.ensure_affection_state(work).get("mode", "base"),
+        switched=_stance_switched,
     )
     samp = calc_sampling(work["ans"], work, "normal")
 
@@ -4041,28 +4273,8 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     _recalled_ltms_view = [] if _unified_timeline_block else _recalled_ltms
     _sac_prompt_block_view = "" if _unified_timeline_block else _sac_prompt_block
 
+    # Ver.10.8: 事前の語彙当てゲートを廃止（資料参照ターンのみPass1直後に喉元1ビットシャッターを判定）
     _gap_mirror_block = ""
-    if _gear_num != 1 and (_recalled_ltms or _record_ltms or _sac_prompt_block):
-        _ic_vis = get_identity_cfg(work)
-        _l1_vis = [m.get("content", "") for m in (_frozen_l01[2:] if isinstance(_frozen_l01, list) else [])]
-        _hist_vis = [h.get("display", "") for h in (work.get("history") or [])[-6:]]
-        # 既読ポインタ圧縮済みチャンクの原文もLLMの履歴窓内に存在するため、誤検知防止のため視界チェック対象へ含める
-        _sac_raw_vis = [
-            f"{ch.get('heading', '')} {ch.get('text', '')}"
-            for ch in ([saccade.get("left"), saccade.get("left2"), saccade.get("right")] + list(saccade.get("extra_lefts") or []))
-            if isinstance(ch, dict) and ch.get("text")
-        ]
-        _gap_mirror_block = ring0.build_visibility_gap_mirror(
-            user_text,
-            _l1_vis,
-            _recalled_ltms,
-            _record_ltms,
-            _sac_prompt_block,
-            _sac_raw_vis,
-            _hist_vis,
-            work.get("pinned_anchors") or [],
-            ignore_names=(_ic_vis.get("ai_name", ""), _ic_vis.get("user_call", ""), _ic_vis.get("ai_first_person", "")),
-        )
 
     _, _persistent_intero, _ephemeral_intero = build_intero_layered(
         work,
@@ -4070,7 +4282,7 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         related_q=related_q,
         record_ltms=_record_ltms,
         gear_num=_gear_num,
-        mood_stamp_block=_mood_rt["stamp_block"],
+        mood_stamp_block="",  # Ver.10.9: 揮発レンズ(_ephemeral_lens_block)へ一本化
         grey_edge_block=_grey_edge_block,
         bookmark_block=_bookmark_block,
         recalled_ltms=_recalled_ltms_view,
@@ -4086,9 +4298,13 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     _persistent_user_body = _base_u_text + _persistent_intero
     _ephemeral_lead = _ephemeral_intero.lstrip("\n")
     _live_user_content = f"{_ephemeral_lead}\n\n{_persistent_user_body}" if _ephemeral_lead else _persistent_user_body
-    _valve_text, _valve_delivery, _valve_requested, _sn_fired_cliff = build_ephemeral_valve(work, gear_num=_gear_num)
-    _turn_text_body = _live_user_content + ("\n\n" + _valve_text if _valve_text else "")
-    _persist_user_body = _live_user_content if _sn_fired_cliff else (_turn_text_body if _append_only else _live_user_content)
+    _valve_text, _valve_delivery, _valve_requested, _sn_fired_cliff = build_ephemeral_valve(work, gear_num=_gear_num, has_gap_mirror=bool(_gap_mirror_block))
+    # Ver.10.7b: [視界の空白] と [今の質感:] を発話末尾へ隣接配置し、発火ターンのみ履歴から蒸発（平常時はKV完全一致）
+    _tail_blocks = [b for b in (_gap_mirror_block, _valve_text) if b]
+    _base_turn_body = _live_user_content + ("\n\n" + "\n\n".join(_tail_blocks) if _tail_blocks else "")
+    # Ver.10.9: 揮発レンズ(C/B/A)は推論送信の先頭のみに差し込み、履歴保存(_persist_user_body)からは完全に蒸発させる
+    _turn_text_body = f"{_ephemeral_lens_block}\n\n{_base_turn_body}" if _ephemeral_lens_block else _base_turn_body
+    _persist_user_body = _live_user_content
 
     u_entry = {
         "role": "user",
@@ -4127,7 +4343,63 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         _turn_payload = _turn_text_body
     msgs = _prefix_msgs + [{"role": "user", "content": _turn_payload}]
 
-    reply, tm = call_llm(msgs, samp, use_slot=True, mode="normal", solo=_has_image)
+    reply, tm = call_llm(msgs, samp, use_slot=True, mode="normal", solo=_has_image, gear_num=_gear_num)
+
+    # Ver.10.8: 可視空間バケツ1本化 ＋ 資料参照ターン限定・喉元1ビットシャッター（ピンクの象ゼロ）
+    had_saccade = bool(saccade.get("left"))
+    en_mode = bool(saccade.get("english_source_mode", False))
+    allowed_parts = []
+    if had_saccade:
+        _l1_vis_bkt = [m.get("content", "") for m in (_frozen_l01[2:] if isinstance(_frozen_l01, list) else [])]
+        _rel_q_bkt = [related_q["text"]] if (isinstance(related_q, dict) and related_q.get("text")) else []
+        allowed_parts = [
+            user_text,
+            saccade["left"].get("text", ""),
+            saccade["left"].get("heading", ""),
+            saccade["left2"].get("text", "") if saccade.get("left2") else "",
+            saccade["left2"].get("heading", "") if saccade.get("left2") else "",
+            " ".join(f"{ex.get('heading', '')} {ex.get('text', '')}" for ex in (saccade.get("extra_lefts") or [])),
+            saccade["right"].get("text", "") if saccade.get("right") else "",
+            saccade["right"].get("heading", "") if saccade.get("right") else "",
+            " ".join(work.get("pinned_anchors", [])),
+            " ".join((h.get("display") or h.get("content", "")) for h in (work.get("history") or [])[-6:]),
+            " ".join(get_long_term_memory_texts(limit=12)),
+            " ".join(_recalled_ltms or []),
+            " ".join(_record_ltms or []),
+            " ".join(_l1_vis_bkt),
+            " ".join(work.get("questions", [])[-5:]),
+            " ".join(_rel_q_bkt),
+        ]
+        if (not _has_image) and _gear_num != 1:
+            _ic_th = get_identity_cfg(work)
+            _throat_hits = ring0.find_throat_ungrounded_claims(
+                reply,
+                "\n".join(allowed_parts),
+                ignore_names=(_ic_th.get("ai_name", ""), _ic_th.get("user_call", ""), _ic_th.get("ai_first_person", "")),
+            )
+            if _throat_hits:
+                # Ver.10.8c: Pass1下書きと嘘単語は破棄し、青の口閉じ単独＋物理冷却で1回だけ言い直す（7B用PURE_GAPは減算撤去）
+                _p2_valve = ring0.build_ring3_valve_block(["ぴしっと青く口が閉じる"], gear_num=_gear_num)
+                _p2_body = f"{_live_user_content}\n\n{_p2_valve}"
+                _p2_samp = dict(samp) if isinstance(samp, dict) else samp
+                if isinstance(_p2_samp, dict):
+                    if "temperature" in _p2_samp:
+                        _p2_samp["temperature"] = min(float(_p2_samp["temperature"]), 0.15)
+                    if "top_p" in _p2_samp:
+                        _p2_samp["top_p"] = min(float(_p2_samp["top_p"]), 0.80)
+                reply, tm = call_llm(
+                    _prefix_msgs + [{"role": "user", "content": _p2_body}],
+                    _p2_samp,
+                    use_slot=True,
+                    mode="normal",
+                    solo=False,
+                    gear_num=_gear_num,
+                )
+                _valve_delivery = "texture_cue"
+                _valve_requested = "ぴしっと青く口が閉じる"
+                if isinstance(tm, dict):
+                    tm["throat_shutter"] = True
+                    tm["throat_hits"] = _throat_hits[:3]
 
     # Ver.10.3: 今回初めて全文投入された資料チャンクIDを既読ポインタへ記録（履歴ターン番号 _tn + 1）
     if _append_only and (not _ephemeral_sticky) and (not _has_image) and saccade.get("left"):
@@ -4150,26 +4422,21 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         if _pf:
             tm["photon_fold"] = _pf
 
-    work["ans"]["fatigue"] = clamp(work["ans"]["fatigue"] + min(0.05, len(reply) / 4500.0), 0.0, 1.0)
+    # Ver.10.9c 案A: 物理KV占有率ベースの疲労度（実コンテキスト負荷＋折畳み蓄積に連動）
+    _fat_ctx_cap = max(2048, int(os.environ.get("ENGINE_FATIGUE_CTX", "10000") or 10000))
+    _cur_fat = float(work["ans"].get("fatigue", 0.05) or 0.05)
+    _pt_used = int(work.get("last_prompt_tokens", 0) or 0)
+    _folded_n = len(work.get("photon_folded_chunks") or [])
+    if _pt_used > 0:
+        _kv_ratio = _pt_used / float(_fat_ctx_cap)
+        _fold_wear = min(0.30, _folded_n * 0.08)
+        _target_fat = 0.05 + _kv_ratio * 0.95 + _fold_wear
+        work["ans"]["fatigue"] = round(clamp(max(_cur_fat, _target_fat), 0.05, 1.0), 4)
+    else:
+        work["ans"]["fatigue"] = round(clamp(_cur_fat + 0.008 + min(0.012, len(reply) / 20000.0), 0.05, 1.0), 4)
 
-    had_saccade = bool(saccade.get("left"))
-    en_mode = bool(saccade.get("english_source_mode", False))
     all_docs_lower = ""
     if had_saccade:
-        allowed_parts = [
-            user_text,
-            saccade["left"].get("text", ""),
-            saccade["left"].get("heading", ""),
-            saccade["left2"].get("text", "") if saccade.get("left2") else "",
-            saccade["left2"].get("heading", "") if saccade.get("left2") else "",
-            " ".join(f"{ex.get('heading', '')} {ex.get('text', '')}" for ex in (saccade.get("extra_lefts") or [])),
-            saccade["right"].get("text", "") if saccade.get("right") else "",
-            saccade["right"].get("heading", "") if saccade.get("right") else "",
-            " ".join(work.get("pinned_anchors", [])),
-            " ".join(h.get("display", "") for h in work["history"][-6:]),
-            " ".join(get_long_term_memory_texts(limit=12)),
-            " ".join(work.get("questions", [])[-5:]),
-        ]
         reply_for_drift, _ = strip_resolved_question_tags(reply)
         drift_terms = detect_drift_terms(reply_for_drift, "\n".join(allowed_parts), english_source_mode=en_mode)
         mode_tag = "（英語資料モード）" if en_mode else ""
@@ -4358,7 +4625,6 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         had_drift_guilt=drift_increased,
         drift_terms=drift_terms,
     )
-    _speech_now, _ = ring0.update_speech_style_from_utterance(work, user_text)
     _, _sn_now = ring0.ensure_speech_and_self_name_state(work)
     _cn_leaks = ring0.detect_cn_leak(clean_reply, vocab_chars=MITSUME_EAR.vocab_chars)
     _cn_note = f"中国語混入検知({','.join(_cn_leaks[:3])})" if _cn_leaks else "純日本語OK"
@@ -4425,8 +4691,6 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         "ear_note": _ear_note,
         "ear_ms": _ear_ms,
         "ear_converted": _ear_converted,
-        "speech_style": _speech_now,
-        "speech_note": ("対等(peer)" if _speech_now == "peer" else "丁寧(polite)"),
         "self_name_note": _sn_now.get("last_note", "平常(透過モード)"),
         "mood_expr": _mood_rt["expr"],
         "mood_breath": _mood_rt["breath"],
@@ -4475,7 +4739,6 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         "mood_expr": ("⚡" + _mood_rt["expr"] if _mood_rt["stamped"] else _mood_rt["expr"]),
         "mood_breath": _mood_rt["breath"],
         "mood_stamped": _mood_rt["stamped"],
-        "speech_style": _speech_now,
         "self_name_fired_cliff": _sn_fired_cliff,
         "next_cliff_armed": _cliff_scan.get("cliff", ""),
         "cn_leaks": _cn_leaks,
@@ -4496,12 +4759,8 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         "user_excerpt": _raw_user_text[:50],
         "reply_excerpt": clean_reply[:70],
     }
-    _staging_action = ring0.detect_staging_action_intent(
-        _raw_user_text,
-        reply_text=clean_reply,
-        pending_memories=work.get("pending_memories"),
-        recent_history=work.get("history", [])[:-2],
-    )
+    # Ver.10.9e: 仮置きは裏側自動選別へ移行したためチャット内操作カードを非表示化
+    _staging_action = None
     _conflict_action = ring0.detect_memory_conflict_intent(
         _raw_user_text,
         reply_text=clean_reply,
@@ -4581,6 +4840,13 @@ def run_overnight_thorn_crosscheck(thorns, resolved_questions=None):
     return matches
 
 
+def _strip_slot_tag_prefix(text):
+    s = str(text or "").strip()
+    s = re.sub(r"^[\-\*・•\d\.\)）\s]+", "", s).strip()
+    s = re.sub(r"^(?:\[\s*(?:CLAIM|COND|主張|条件)\s*\]|(?:CLAIM|COND|主張|条件))\s*[:：]?\s*", "", s, flags=re.I).strip()
+    return s
+
+
 def _extract_capped_pending_lines(sl_out, existing_texts, max_items=NREM_MAX_PENDING):
     results = []
     seen = set(existing_texts)
@@ -4588,7 +4854,11 @@ def _extract_capped_pending_lines(sl_out, existing_texts, max_items=NREM_MAX_PEN
         raw = ln.strip()
         if not raw or re.match(r"^(?:以下|要約|抽出|記憶|長期記録).{0,25}[:：]$", raw):
             continue
-        cleaned = re.sub(r"^[\-\*・•\d\.\)）\s]+", "", raw).strip()
+        raw_no_bullet = re.sub(r"^[\-\*・•\d\.\)）\s]+", "", raw).strip()
+        # 単体の [COND] / COND: 行は仮記憶本体として採用しない
+        if re.match(r"^(?:\[\s*(?:COND|条件)\s*\]|(?:COND|条件)\s*[:：])", raw_no_bullet, flags=re.I):
+            continue
+        cleaned = _strip_slot_tag_prefix(raw_no_bullet)
         if len(cleaned) < 8 or cleaned in seen:
             continue
         seen.add(cleaned)
@@ -4614,6 +4884,157 @@ def handle_sleep_dream():
                     purge_temp_doc_store()
             res_payload["state"] = get_ui_state_payload(STATE)
         return res_payload
+
+
+def _hippo_norm_text(text):
+    s = _strip_slot_tag_prefix(text)
+    s = re.sub(r"（条件[:：][^）]*）", "", s)
+    s = re.sub(r"\(条件[:：][^)]*\)", "", s)
+    s = re.sub(r"[\s。、！？.,!?「」『』（）()\[\]・:：\-―ー]+", "", s)
+    return s.lower()
+
+
+def _hippo_text_match(a, b):
+    na = _hippo_norm_text(a)
+    nb = _hippo_norm_text(b)
+    if len(na) < 5 or len(nb) < 5:
+        return False
+    if (na in nb or nb in na) and min(len(na), len(nb)) >= 6:
+        if (min(len(na), len(nb)) / float(max(len(na), len(nb)))) >= 0.42:
+            return True
+    ba = {na[i : i + 2] for i in range(len(na) - 1)}
+    bb = {nb[i : i + 2] for i in range(len(nb) - 1)}
+    if not ba or not bb:
+        return False
+    jac = len(ba & bb) / float(len(ba | bb))
+    return jac >= 0.45
+
+
+def _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, promote_fn=None):
+    """
+    Ver.10.9e 海馬裏バッファ自動選別:
+      - [CLAIM]/[COND] 生タグのクリーニング
+      - 反復出現カウント（別セッション再登場で seen_sessions += 1）
+      - REM検算NG（膨らませ注意等）は即時揮発
+      - 反復出現(>=2) または 固定した共有メモ(pinned_anchors)一致 は静かに長期記憶へ自動昇格
+      - 1回限りの話題・勘違いは2回目の睡眠(TTL=2)で自然揮発
+    """
+    all_p = [p for p in (work.get("pending_memories") or []) if isinstance(p, dict)]
+    added_ptrs = {id(x) for x in (added_pending or [])}
+    old_items = [p for p in all_p if id(p) not in added_ptrs]
+    new_items = [p for p in all_p if id(p) in added_ptrs]
+
+    for p in all_p:
+        if p.get("claim"):
+            p["claim"] = _strip_slot_tag_prefix(p["claim"])
+        if p.get("text"):
+            p["text"] = _strip_slot_tag_prefix(p["text"])
+
+    refreshed_ptrs = set()
+    merged = list(old_items)
+
+    # 1) 今回抽出された新候補が既存バッファと一致したら重複追加せず反復カウント+1
+    for np in new_items:
+        n_key = np.get("claim") or np.get("text") or ""
+        matched_old = None
+        for op in old_items:
+            o_key = op.get("claim") or op.get("text") or ""
+            if _hippo_text_match(n_key, o_key):
+                matched_old = op
+                break
+        if matched_old is not None:
+            matched_old["seen_sessions"] = int(matched_old.get("seen_sessions", 1) or 1) + 1
+            refreshed_ptrs.add(id(matched_old))
+            if np.get("dream_audit"):
+                matched_old["dream_audit"] = np["dream_audit"]
+            if np.get("condition") and not matched_old.get("condition"):
+                matched_old["condition"] = np["condition"]
+        else:
+            np.setdefault("seen_sessions", 1)
+            merged.append(np)
+
+    # 2) sl_out 本文側で既存バッファと同一話題が再抽出されていた場合も反復カウント+1
+    sl_cands = []
+    for ln in (sl_out or "").splitlines():
+        raw_nb = re.sub(r"^[\-\*・•\d\.\)）\s]+", "", ln.strip()).strip()
+        if not raw_nb or re.match(r"^(?:\[\s*(?:COND|条件)\s*\]|(?:COND|条件)\s*[:：])", raw_nb, flags=re.I):
+            continue
+        cln = _strip_slot_tag_prefix(raw_nb)
+        if len(cln) >= 6:
+            sl_cands.append(cln)
+
+    for op in old_items:
+        if id(op) in refreshed_ptrs:
+            continue
+        o_key = op.get("claim") or op.get("text") or ""
+        if any(_hippo_text_match(o_key, sc) for sc in sl_cands):
+            op["seen_sessions"] = int(op.get("seen_sessions", 1) or 1) + 1
+            refreshed_ptrs.add(id(op))
+
+    anchors = [str(a).strip() for a in (work.get("pinned_anchors") or []) if str(a).strip()]
+
+    def _default_promote(item):
+        ring0.transition_status(item, "promoted", manual_approved=True, reason="hippocampus_auto_promote")
+        append_long_term_memories(
+            [item["text"]],
+            source_session=item.get("source_session"),
+            meta_overrides=item,
+        )
+
+    do_promote = promote_fn if callable(promote_fn) else _default_promote
+
+    survivors = []
+    promoted_cnt = 0
+    evap_rem_cnt = 0
+    evap_ttl_cnt = 0
+
+    for p in merged:
+        p_key = p.get("claim") or p.get("text") or ""
+        if len(_hippo_norm_text(p_key)) < 5:
+            evap_ttl_cnt += 1
+            continue
+
+        da = p.get("dream_audit") if isinstance(p.get("dream_audit"), dict) else {}
+        da_status = str(da.get("status") or "").strip()
+        anchor_hit = any(_hippo_text_match(p_key, a) for a in anchors)
+        seen_n = int(p.get("seen_sessions", 1) or 1)
+        is_fresh = (id(p) in added_ptrs) or (id(p) in refreshed_ptrs)
+        age = 1 if is_fresh else (int(p.get("sleep_age", 1) or 1) + 1)
+
+        p["seen_sessions"] = seen_n
+        p["sleep_age"] = age
+        p["last_hippo_at"] = now_iso
+
+        # A) REM検算NG（膨らませ注意等）はアンカー一致がない限り即時揮発
+        if da_status and da_status != "seated_ok" and not anchor_hit:
+            evap_rem_cnt += 1
+            continue
+
+        # B) 反復出現(2セッション以上) または 共有メモ一致 は長期記憶へ自動昇格
+        if (anchor_hit or seen_n >= 2) and (da_status in ("", "seated_ok")):
+            try:
+                do_promote(p)
+                promoted_cnt += 1
+                continue
+            except Exception:
+                pass
+
+        # C) 1回限りの話題・勘違いは2回目の睡眠で自然揮発
+        if age >= 2:
+            evap_ttl_cnt += 1
+            continue
+
+        # D) 次のセッションまで裏バッファで静かに待機
+        survivors.append(p)
+
+    work["pending_memories"] = survivors[-6:]
+    return {
+        "promoted": promoted_cnt,
+        "evaporated": evap_rem_cnt + evap_ttl_cnt,
+        "evap_rem": evap_rem_cnt,
+        "evap_ttl": evap_ttl_cnt,
+        "retained": len(work["pending_memories"]),
+    }
 
 
 def _execute_sleep_dream_on_work(work):
@@ -4687,8 +5108,12 @@ def _execute_sleep_dream_on_work(work):
     today_str = now_iso[:10]
     added_pending = []
     for i, slot in enumerate(parsed_slots):
-        cl = slot["claim"].strip()
-        cd = slot["condition"].strip()
+        cl = _strip_slot_tag_prefix(slot.get("claim", ""))
+        cd = _strip_slot_tag_prefix(slot.get("condition", ""))
+        if len(cl) < 6:
+            continue
+        slot["claim"] = cl
+        slot["condition"] = cd
         full_txt = f"{cl}（条件: {cd}）" if cd else cl
         if len(cl) < 6 or full_txt in existing_all:
             continue
@@ -4791,6 +5216,9 @@ def _execute_sleep_dream_on_work(work):
             else:
                 target_p["cond_note"] = f"{target_p.get('cond_note', '')} / 🌙夢検算OK".strip(" /")
 
+    _hippo_rep = _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso)
+    ltm_entries = load_long_term_memory()
+
     qm = re.search(r"疑問[:：]\s*(.+)", dr_out)
     if qm:
         _q_txt = qm.group(1).strip()
@@ -4823,6 +5251,7 @@ def _execute_sleep_dream_on_work(work):
     temp_count_before_purge = len(load_temp_doc_store().get("docs", []))
 
     work["ans"] = {"fatigue": 0.05}
+    work["last_prompt_tokens"] = 0
     work["turn_counter"] = int(work.get("turn_counter", 0) or 0) + 2
     work["history"] = []
     work["photon_fold_idx"] = 0
@@ -4845,7 +5274,7 @@ def _execute_sleep_dream_on_work(work):
     tq_note = f" / 一時知識検疫:+{len(temp_quarantined)}件" if temp_quarantined else ""
     purge_note = f" / 一時資料パージ:{temp_count_before_purge}件{tq_note}" if (temp_count_before_purge or temp_quarantined) else ""
     wash_note = f" / 海馬洗浄:通過{glymph_wash['summary']['promoted']}・保留{glymph_wash['summary']['retained']}・廃棄{glymph_wash['summary']['washed']}" if glymph_wash["total"] else ""
-    pending_status = f"仮記憶候補: +{len(added_pending)}件（待機中{len(work['pending_memories'])}件 / 正式記録{len(ltm_entries)}件{cross_note}{purge_note}{wash_note}）"
+    pending_status = f"海馬整理: 自動昇格+{_hippo_rep['promoted']}件・揮発{_hippo_rep['evaporated']}件（裏保持{len(work['pending_memories'])}件 / 正式記録{len(ltm_entries)}件{cross_note}{purge_note}{wash_note}）"
     work["last_meta"] = {
         "temperature": samp["temperature"],
         "top_p": samp["top_p"],
@@ -4857,12 +5286,12 @@ def _execute_sleep_dream_on_work(work):
         "question_note": "睡眠リセット",
         "research_note": f"一時資料パージ({temp_count_before_purge}件)" if temp_count_before_purge else "待機中",
         "gov_summary": _gov_sleep_note,
-        "speech_note": _rel_sleep_note,
+        "cliff_note": _rel_sleep_note,
         "self_name_note": "平常(睡眠リセット・透過モード)",
         "cn_note": "純日本語OK",
     }
     return {
-        "sleep_summary": f"{sl_out}\n（{pending_status} / {_rel_sleep_note} → 右パネルの「未開封の仮置き」で ✓ したものだけ正式記録へ入ります）".strip(),
+        "sleep_summary": f"{sl_out}\n（{pending_status} / {_rel_sleep_note}）".strip(),
         "pending_added": added_pending,
         "audited_pending": audit_targets,
         "glymphatic_wash": glymph_wash["summary"],
@@ -4980,6 +5409,16 @@ HTML_PAGE = r"""<!doctype html>
   .inline-act-meta { font-size:11px; color:#94a3b8; }
   .undo-banner { background:#24211a; border:1px solid #8a6d3b; color:#fde68a; border-radius:8px; padding:8px 11px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:12px; }
   @media (max-width:860px){ body{flex-direction:column;height:auto;overflow:auto;} .right{max-width:none;height:auto;} #log{min-height:48vh;} }
+
+  details.q-fold { border:1px solid #2a3346; border-radius:8px; background:#141a25; margin-top:6px; overflow:hidden; }
+  details.q-fold summary { cursor:pointer; list-style:none; display:flex; align-items:center; justify-content:space-between; padding:7px 10px; font-size:12px; font-weight:600; color:#d7e0f2; user-select:none; }
+  details.q-fold summary::-webkit-details-marker { display:none; }
+  details.q-fold summary .q-caret::before { content:"▸"; display:inline-block; margin-right:6px; color:#8b97ad; transition:transform .15s ease; }
+  details.q-fold[open] summary .q-caret::before { transform:rotate(90deg); }
+  details.q-fold .list { margin:0; padding:0 8px 8px; }
+  details.q-fold .del-row { align-items:flex-start; gap:8px; padding:7px 8px; }
+  details.q-fold .del-txt { font-size:12px; line-height:1.55; white-space:normal; word-break:break-word; }
+  .q-empty { color:#7f8ca3; font-size:11.5px; padding:4px 4px 2px; list-style:none; }
 </style>
 </head>
 <body>
@@ -5005,16 +5444,7 @@ HTML_PAGE = r"""<!doctype html>
         </div>
         <button type="button" class="calm" style="margin-left:auto;" onclick="submitGenesisIntro()">保存してはじめる</button>
       </div>
-      <div id="genFloorPreview" style="font-size:11px;color:#fecaca;">輪郭: 澄みわたる温かく寄り添う愛着の赤い床（L0固定・会話中不変）</div>
-    </div>
-
-    <div class="gear-inline-wrap">
-      <div class="gear-inline-bar">
-        <span class="gear-meta">応答テンポ:</span>
-        <button type="button" class="gear-btn active" data-g="auto" onclick="selectGearMode('auto', this)">自動</button>
-        <button type="button" class="gear-btn" data-g="1" onclick="selectGearMode('1', this)">⚡爆速即応</button>
-        <button type="button" class="gear-btn" data-g="2" onclick="selectGearMode('2', this)">🧭標準1パス</button>
-      </div>
+      <div id="genFloorPreview" style="font-size:11px;color:#fecaca;">輪郭: ぽかぽか寄り添う愛着の赤い床（L0固定・会話中不変）</div>
     </div>
 
     <div id="imgPreviewBar" style="display:none;padding:5px 12px;background:#192233;border-top:1px solid var(--line);font-size:11.5px;color:#9ec5ff;align-items:center;gap:8px;">
@@ -5032,41 +5462,33 @@ HTML_PAGE = r"""<!doctype html>
   <div class="right">
     <div class="tab-bar">
       <button type="button" class="tab-btn active" onclick="switchTab('tab-main', this)">いま・資料</button>
-      <button type="button" class="tab-btn" onclick="switchTab('tab-memory', this)">記憶・睡眠</button>
+      <button type="button" class="tab-btn" onclick="switchTab('tab-memory', this)">記憶・知識</button>
     </div>
 
     <!-- メイン：対話スタイル・疲労度・キャッシュ再利用率・資料取り込み・自己紹介・履歴リセット -->
     <div id="tab-main" class="tab-pane active">
       <div class="card">
-        <h3><span id="triadTitle">思考軸：基準（明瞭×すっと切磋）</span><span class="badge dyn" id="kvRateBadge">キャッシュ再利用: -</span></h3>
-        <div class="floor-pill">
-          <span id="floorFixedBadge">🔴 赤い床（L0固定）：女性的（愛着）</span>
-          <button type="button" onclick="reopenGenesisIntro()">自己紹介で切替</button>
-        </div>
-        <div style="font-size:10.5px;color:#9aa7bd;margin-bottom:5px;">思考の3軸（赤い床は不変・知覚と推進の2極のみ切替）</div>
-        <div class="aff-grid" id="affGrid">
-          <button type="button" class="aff-btn" data-mode="base" onclick="setAffectionMode('base')">
-            <span>🧭 基準</span><span class="aff-sub">明瞭×すっと<br>一歩先読み</span>
-          </button>
-          <button type="button" class="aff-btn" data-mode="explore" onclick="setAffectionMode('explore')">
-            <span>🔍 探求</span><span class="aff-sub">透徹×くっきりと<br>根拠・見抜き</span>
-          </button>
-          <button type="button" class="aff-btn" data-mode="ideate" onclick="setAffectionMode('ideate')">
-            <span>💡 発想</span><span class="aff-sub">見晴らし×えいっと<br>別解・創発</span>
-          </button>
-        </div>
+        <h3><span id="triadTitle">自律状態：基準（しっくり×すぱっと基準）</span><span class="badge dyn" id="kvRateBadge">キャッシュ再利用: -</span></h3>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 4px;">
           <span class="badge dyn" id="fogBadge">視界: -</span>
-          <span class="badge" id="lightBadge">手元: -</span>
+          <span class="badge" id="lightBadge" style="display:none;">手元: -</span>
         </div>
-        <div class="meter" style="margin-top:6px;">
-          <div class="meter-row"><span id="feelText">疲労度（睡眠で回復）</span><span id="v_fat">-</span></div>
-          <div class="bar"><div id="b_fat" class="fill" style="background:#9d7cf2;width:0%"></div></div>
+        <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
+          <div class="meter" style="flex:1;margin:0;">
+            <div class="meter-row"><span id="feelText">疲労度（睡眠で回復）</span><span id="v_fat">-</span></div>
+            <div class="bar"><div id="b_fat" class="fill" style="background:#9d7cf2;width:0%"></div></div>
+          </div>
+          <button style="white-space:nowrap;flex-shrink:0;padding:7px 11px;font-size:11.5px;" class="warm" onclick="doSleep()">🌙 睡眠＆夢を実行</button>
         </div>
-        <button type="button" id="openStagingBtn" class="grey-btn" onclick="openStagingModal()">
+        <button type="button" id="openStagingBtn" class="grey-btn" style="display:none;" onclick="openStagingModal()">
           <span id="openStagingLabel">📝 未開封の仮置きを確認</span>
           <span class="badge" id="openStagingCount">0件</span>
         </button>
+      </div>
+
+      <div class="card">
+        <h3><span>📌 固定した共有メモ</span><span class="badge" id="anchorCount">0件</span></h3>
+        <ul class="list" id="anchorList"></ul>
       </div>
 
       <div class="card">
@@ -5088,6 +5510,18 @@ HTML_PAGE = r"""<!doctype html>
       </div>
 
       <div class="card">
+        <h3><span>🌙 夢のログ</span><span class="act-pair"><button type="button" id="researchTopBtn" class="mini-res" onclick="researchQuestion(null)">🔎 調査(1件)</button><button type="button" class="mini-clear" onclick="clearAllQuestions()">全消去</button></span></h3>
+        <details id="qResearchBox" class="q-fold">
+          <summary><span><span class="q-caret"></span>🔎 調査ログ</span><span class="badge dyn" id="qResearchCount">0件</span></summary>
+          <ul class="list" id="qResearchList"></ul>
+        </details>
+        <details id="qSleepBox" class="q-fold">
+          <summary><span><span class="q-caret"></span>💤 寝言ログ</span><span class="badge" id="qSleepCount">0件</span></summary>
+          <ul class="list" id="qSleepList"></ul>
+        </details>
+      </div>
+
+      <div class="card">
         <h3><span>プロフィール・履歴管理</span></h3>
         <div id="genesisSummary" class="meta" style="margin-bottom:8px;">-</div>
         <div class="btns">
@@ -5100,30 +5534,8 @@ HTML_PAGE = r"""<!doctype html>
     <!-- サブ：記憶・睡眠などの裏知識 -->
     <div id="tab-memory" class="tab-pane">
       <div class="card">
-        <h3>睡眠と記憶の整理</h3>
-        <div class="btns">
-          <button class="warm" onclick="doSleep()">🌙 睡眠＆夢を実行</button>
-          <button class="research" onclick="researchQuestion(null)">🔎 疑問を調べる(1件)</button>
-        </div>
-        <button type="button" id="openStagingBtnMem" class="grey-btn" onclick="openStagingModal()">
-          <span id="openStagingLabelMem">📝 机の端の未開封の仮置きを開く</span>
-          <span class="badge" id="openStagingCountMem">0件</span>
-        </button>
-      </div>
-
-      <div class="card">
-        <h3><span>📌 固定した共有メモ</span><span class="badge" id="anchorCount">0件</span></h3>
-        <ul class="list" id="anchorList"></ul>
-      </div>
-
-      <div class="card">
         <h3><span>引き継いでいる長期記憶</span><button type="button" class="mini-clear" onclick="clearAllMemory()">全消去</button></h3>
         <ul class="list" id="memList"></ul>
-      </div>
-
-      <div class="card">
-        <h3><span>夢から持ち帰った疑問</span><button type="button" class="mini-clear" onclick="clearAllQuestions()">全消去</button></h3>
-        <ul class="list" id="qList"></ul>
       </div>
     </div>
   </div>
@@ -5165,7 +5577,7 @@ function selectGenesisLoveForm(lf) {
   document.querySelectorAll('.lf-btn').forEach(b => b.classList.toggle('active', b.dataset.lf === window.__genLoveForm));
   const prev = document.getElementById('genFloorPreview');
   if (prev) {
-    prev.textContent = `輪郭: 澄みわたる温かく寄り添う${window.__genLoveForm}の赤い床（L0固定・会話中不変）`;
+    prev.textContent = (window.__genLoveForm === '愛護') ? '輪郭: のびのび見守る愛護の赤い床（L0固定・会話中不変）' : '輪郭: ぽかぽか寄り添う愛着の赤い床（L0固定・会話中不変）';
   }
 }
 
@@ -5177,10 +5589,9 @@ function switchTab(tabId, btn) {
   if (btn) btn.classList.add('active');
 }
 
-function selectGearMode(g, btn) {
-  window.__gearOverride = g;
-  document.querySelectorAll('.gear-btn').forEach(b => b.classList.remove('active'));
-  if (btn) btn.classList.add('active');
+window.__gearOverride = 'auto';
+function selectGearMode() {
+  window.__gearOverride = 'auto';
 }
 
 function addMsg(role, text) {
@@ -5219,10 +5630,7 @@ function renderState(st, rebuildLog=false) {
     document.getElementById('hdrTitle').textContent = `${gen.ai_name} — 半感情AI パートナー`;
   }
 
-  document.getElementById('triadTitle').textContent = `思考軸：${STYLE_LABELS[mode] || mode}（${tr.mood_expr || mode}）`;
-  const fbPill = document.getElementById('floorFixedBadge');
-  if (fbPill) fbPill.textContent = `🔴 赤い床（L0固定）：${lovePersona}`;
-  document.querySelectorAll('.aff-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  document.getElementById('triadTitle').textContent = `自律状態：${STYLE_LABELS[mode] || mode}（${tr.mood_expr || mode}）`;
 
   const fatPct = Math.min(100, Math.round((a.fatigue || 0) * 100));
   document.getElementById('v_fat').textContent = `${fatPct}%`;
@@ -5275,7 +5683,7 @@ function renderState(st, rebuildLog=false) {
   const pendings = st.pending_memories || [];
   const gTier = cl.grey_tier || (pendings.length === 0 ? 'clear' : (pendings.length <= 2 ? 'thin' : (pendings.length <= 4 ? 'cloudy' : 'dense')));
   const gUi = cl.grey_ui_label || `仮置き(${pendings.length})`;
-  [['openStagingBtn','openStagingLabel','openStagingCount'], ['openStagingBtnMem','openStagingLabelMem','openStagingCountMem']].forEach(([bId, lId, cId]) => {
+  [['openStagingBtn','openStagingLabel','openStagingCount']].forEach(([bId, lId, cId]) => {
     const bEl = document.getElementById(bId);
     const lEl = document.getElementById(lId);
     const cEl = document.getElementById(cId);
@@ -5312,22 +5720,72 @@ function renderState(st, rebuildLog=false) {
     li.appendChild(sp); li.appendChild(btn); ml.appendChild(li);
   });
 
-  const ql = document.getElementById('qList'); ql.innerHTML = '';
+  const qResList = document.getElementById('qResearchList');
+  const qSlpList = document.getElementById('qSleepList');
+  const qResCntEl = document.getElementById('qResearchCount');
+  const qSlpCntEl = document.getElementById('qSleepCount');
+  const qTopBtn = document.getElementById('researchTopBtn');
+  if (qResList) qResList.innerHTML = '';
+  if (qSlpList) qSlpList.innerHTML = '';
+
+  const _isSleepTalkQuestion = (qText) => {
+    const t = String(qText || '').trim();
+    if (!t) return true;
+    const nonTechKata = new Set([
+      'アイデンティティ','ニュアンス','プリント','プロフィール','メッセージ','イメージ',
+      'ムード','テキスト','リズム','テンポ','バランス','キャラクター','コミュニケーション',
+      'パーソナルスペース','ポジション','タイミング','スタンス'
+    ]);
+    const hasLatinTerm = /\b(?!(?:AI|OK|NG|UI|OS)\b)[A-Za-z][A-Za-z0-9._+-]{1,}\b/.test(t);
+    const kataMatches = t.match(/[ァ-ヶー]{4,}/g) || [];
+    const hasDomainKata = kataMatches.some(w => !nonTechKata.has(w));
+    const hasFactCue = /(?:規格|仕様|歴史|由来|法律|論文|実験|アルゴリズム|仕組み|原理|手法|手順|エラー|設定|性能|価格|統計|研究|効果|ベンチマーク|メモリ|キャッシュ|モデル|GPU|CPU|API)/.test(t);
+    const hasSelfDreamCue = /(?:この夢|私自身|私の記憶|誰かの想像|創作物|名前|呼称|呼び方|境界線|宙吊り|距離感|アイデンティティ|刻印|守護|支配|気持ち|輪郭|赤い床|プリント|溶け|れんだ|ねおん|先輩|りんちゃん)/.test(t);
+    if (hasLatinTerm || hasDomainKata || (hasFactCue && !hasSelfDreamCue)) return false;
+    if (hasSelfDreamCue) return true;
+    return !hasFactCue;
+  };
+
+  const resItems = [];
+  const slpItems = [];
   (st.questions || []).forEach((q, idx) => {
-    const li = document.createElement('li'); li.className = 'del-row';
-    const sp = document.createElement('span'); sp.className = 'del-txt'; sp.textContent = q;
-    const pair = document.createElement('span'); pair.className = 'act-pair';
-    const rBtn = document.createElement('button'); rBtn.type = 'button'; rBtn.className = 'mini-res'; rBtn.textContent = '🔎'; rBtn.onclick = () => researchQuestion(idx);
-    const dBtn = document.createElement('button'); dBtn.type = 'button'; dBtn.className = 'mini-del'; dBtn.textContent = '×'; dBtn.onclick = () => deleteQuestionItem(idx);
-    pair.appendChild(rBtn); pair.appendChild(dBtn);
-    li.appendChild(sp); li.appendChild(pair); ql.appendChild(li);
+    if (_isSleepTalkQuestion(q)) slpItems.push({q, idx});
+    else resItems.push({q, idx});
   });
+
+  if (qResCntEl) qResCntEl.textContent = `${resItems.length}件`;
+  if (qSlpCntEl) qSlpCntEl.textContent = `${slpItems.length}件`;
+  if (qTopBtn) qTopBtn.textContent = resItems.length > 0 ? `🔎 調査(${resItems.length}件)` : '🔎 調査(0件)';
+
+  const _appendQRows = (ul, rows, allowResearch, emptyMsg) => {
+    if (!ul) return;
+    if (!rows.length) {
+      const em = document.createElement('li');
+      em.className = 'q-empty';
+      em.textContent = emptyMsg;
+      ul.appendChild(em);
+      return;
+    }
+    rows.forEach(({q, idx}) => {
+      const li = document.createElement('li'); li.className = 'del-row';
+      const sp = document.createElement('span'); sp.className = 'del-txt'; sp.textContent = q;
+      const pair = document.createElement('span'); pair.className = 'act-pair';
+      if (allowResearch) {
+        const rBtn = document.createElement('button'); rBtn.type = 'button'; rBtn.className = 'mini-res'; rBtn.textContent = '🔎'; rBtn.onclick = () => researchQuestion(idx);
+        pair.appendChild(rBtn);
+      }
+      const dBtn = document.createElement('button'); dBtn.type = 'button'; dBtn.className = 'mini-del'; dBtn.textContent = '×'; dBtn.onclick = () => deleteQuestionItem(idx);
+      pair.appendChild(dBtn);
+      li.appendChild(sp); li.appendChild(pair); ul.appendChild(li);
+    });
+  };
+  _appendQRows(qResList, resItems, true, '調査対象の疑問はまだありません');
+  _appendQRows(qSlpList, slpItems, false, '寝言ログはまだありません');
 
   if (rebuildLog) {
     logEl.innerHTML = '';
-    if (gen.completed && (st.genesis_l0_messages || []).length > 0) {
-      (st.genesis_l0_messages || []).slice(0, 2).forEach(m0 => addMsg(m0.role, m0.content));
-    } else if (!gen.completed) {
+    // Ver.10.9: L0原点記憶は裏アンカー専用とし、履歴クリア後のチャット画面へ挨拶を描画しない
+    if (!gen.completed) {
       addMsg('assistant', 'はじめまして！下の欄からAIの名前と、あなたの呼ばれ方を教えてくれる？');
     }
     (st.history || []).forEach(h => addMsg(h.role, h.display || h.content));
@@ -5381,24 +5839,6 @@ async function resetHistoryClean() {
   if (!confirm('今の会話履歴をリセットしますか？（大切な長期記憶や取り込んだ資料はそのまま引き継がれます）')) return;
   await fetch('/api/history/clear', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
   location.reload();
-}
-
-async function setFloorMode(floor) {
-  try {
-    const r = await fetch('/api/floor/set', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({floor})});
-    const d = await r.json();
-    if (d.error) throw new Error(d.error);
-    renderState(d.state, false);
-  } catch (e) { addMsg('sys', 'エラー: ' + e.message); }
-}
-
-async function setAffectionMode(mode) {
-  try {
-    const r = await fetch('/api/affection/set', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({mode})});
-    const d = await r.json();
-    if (d.error) throw new Error(d.error);
-    renderState(d.state, false);
-  } catch (e) { addMsg('sys', 'エラー: ' + e.message); }
 }
 
 async function sendChat() {
@@ -5923,7 +6363,6 @@ class Handler(BaseHTTPRequestHandler):
             rows, total_rows, fbytes = _read_gear_log_tail(lim)
             with STATE_LOCK:
                 gov = ring0.ensure_governor_state(STATE)
-                sp_style, _ = ring0.ensure_speech_and_self_name_state(STATE)
                 tel = {
                     "ok": True,
                     "engine_backend": ENGINE_BACKEND,
@@ -5937,7 +6376,6 @@ class Handler(BaseHTTPRequestHandler):
                     "seen_chunks": len(STATE.get("seen_chunk_turns") or {}),
                     "fatigue": (STATE.get("ans") or {}).get("fatigue", 0.05),
                     "drift": (STATE.get("pivots") or {}).get("drift", DRIFT_HOME),
-                    "speech_style": sp_style,
                     "clarity_lightness": ring0.compute_morning_clarity_and_lightness(STATE, load_long_term_memory()),
                     "mitsume_ear": bool(STATE.get("mitsume_ear_enabled", True)),
                     "append_only": bool(STATE.get("daytime_append_only", True)),
@@ -6123,10 +6561,9 @@ class Handler(BaseHTTPRequestHandler):
             save_state(STATE)
             self.send_json({"ok": True, "message": f"消える付箋レーンを {'ON（一時資料・しおりを履歴から蒸発）' if _en else 'OFF（Engine35向けKV優先）'} に切り替えました", "state": get_ui_state_payload(STATE)})
         elif self.path == "/api/speech_style/set":
-            _sp = ring0.set_speech_style(STATE, body.get("style", "peer"))
-            STATE["session_prefix_l0_l1"] = []
+            ring0.ensure_speech_and_self_name_state(STATE)
             save_state(STATE)
-            self.send_json({"ok": True, "speech_style": _sp, "message": f"口調基準を「{'対等(peer)' if _sp == 'peer' else '丁寧(polite)'}」へ切り替えました", "state": get_ui_state_payload(STATE)})
+            self.send_json({"ok": True, "deprecated": True, "message": "口調基準は廃止されました（会話の自然な流れに委ねます）", "state": get_ui_state_payload(STATE)})
         elif self.path == "/api/floor/set":
             _req_lf = body.get("love_form", body.get("floor"))
             ring0.set_affection_mode(STATE, floor=_req_lf)
@@ -6140,7 +6577,9 @@ class Handler(BaseHTTPRequestHandler):
                 "state": get_ui_state_payload(STATE),
             })
         elif self.path == "/api/affection/set":
-            ring0.set_affection_mode(STATE, mode=body.get("mode"), floor=body.get("floor"), love_form=body.get("love_form"))
+            _aff_set = ring0.set_affection_mode(STATE, mode=body.get("mode"), floor=body.get("floor"), love_form=body.get("love_form"))
+            if body.get("mode") is not None:
+                _aff_set["manual_override_once"] = True
             save_state(STATE)
             _tri = ring0.compute_affection_triad(STATE)
             self.send_json({

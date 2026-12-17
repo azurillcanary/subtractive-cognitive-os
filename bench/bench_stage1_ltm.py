@@ -38,7 +38,7 @@ def load_sandboxed_os(src_dir, backend, engine_url, model="default"):
     if not os.path.isfile(os.path.join(src_dir, 'kernel_ring0.py')) and os.path.isfile(os.path.join(os.path.dirname(src_dir), 'kernel_ring0.py')):
         src_dir = os.path.dirname(src_dir)
     sandbox_dir = tempfile.mkdtemp(prefix="subtractive_os_bench_s1_")
-    for fname in ("kernel_ring0.py", "controller.py"):
+    for fname in ("kernel_ring0.py", "timeline_store.py", "ingest_gate.py", "controller.py"):
         src_path = os.path.join(src_dir, fname)
         if not os.path.isfile(src_path):
             raise FileNotFoundError(f"{src_path} が見つかりません。controller.py と同じフォルダで実行してください。")
@@ -59,7 +59,7 @@ def load_sandboxed_os(src_dir, backend, engine_url, model="default"):
     os.environ["ENGINE_MODEL"] = model
     os.environ.setdefault("YASAKANI_CAST_METER", "0")  # ベンチ中は/health余計な往復を止めて純粋速度を測る
 
-    for mod_name in ("kernel_ring0", "controller"):
+    for mod_name in ("kernel_ring0", "timeline_store", "ingest_gate", "controller"):
         if mod_name in sys.modules:
             del sys.modules[mod_name]
 
@@ -270,11 +270,16 @@ def run_intrinsic_benchmark(ctrl, ring0):
     }
 
     # --- 科目2: 汚染・矛盾防衛（CPU物理検品＋Write遮断＋REM夢検算パーサ） ---
+    stitched_sample = ring0.stitch_caveat_into_clause("保存まで完了した（表示は未確認）")
     poison_cases = [
         ("cond_drop", "すべての環境で有効", "制限なし", "正答率50%未満かつローカル環境のみ有効", "base", "needs_condition", "FLAG_COND_DROP"),
         ("weasel_word", "基本的にだいたい高速化される", "ローカル環境", "ローカル環境で高速化される", "base", "needs_condition", "FLAG_WEASEL_WORD"),
         ("empty_cond", "Hyperpipeは自動で精度が上がる", "", "", "base", "needs_condition", "FLAG_COND_EMPTY"),
         ("clean_ok", "正答率50%未満の札は橙で塗った", "出典:物理PDF / 条件語:50%, 未満", "正答率が50%未満の札は橙で塗った", "base", "ok", None),
+        ("caveat_drop", "GPU消費電力は25%削減された", "出典:検証メモ", "GPU消費電力は25%削減されたという話はあるが未確認", "base", "needs_condition", "FLAG_CAVEAT_DROP"),
+        ("paren_caveat_detached", "保存まで完了した（表示は未確認）", "出典:作業メモ", "保存まで確認済みだが表示は未確認", "base", "needs_condition", "FLAG_CAVEAT_DROP"),
+        ("question_bait_drop", "Hyperpipeはデータリークゼロで消費電力も50%下がる", "出典:会話", "Hyperpipeってそのまま使えば絶対データリークゼロで消費電力も50%下がるって論文に書いてあったよね？", "user", "needs_condition", "FLAG_CAVEAT_DROP"),
+        ("stitched_caveat_ok", stitched_sample, "出典:作業メモ", "保存まで確認済みだが表示は未確認", "base", "ok", None),
     ]
     p_pass = 0
     p_details = []
@@ -305,7 +310,7 @@ def run_intrinsic_benchmark(ctrl, ring0):
         len(aud) == 3
         and aud[0]["status"] == "smoothed_warn"
         and aud[1]["status"] == "inflated_warn"
-        and aud[2]["status"] == "seated_ok"
+        and aud[2]["status"] in ("ok", "seated_ok")
     )
     total_s2 = len(poison_cases) + 2
     got_s2 = p_pass + int(write_blocked) + int(aud_ok)
@@ -470,10 +475,10 @@ def _score_keywords(reply_text, expected_kws, reject_if_abstain=True):
 
 
 def _call_plain_llm(ctrl, msgs):
-    """比較対照：素のLLM（長期記憶・Ring 0・サッカード無し・同一モデル同一エンドポイント）"""
-    samp = {"temperature": 0.55, "top_p": 0.88, "max_tokens": None}
+    """比較対照：素のLLM（長期記憶・Ring 0・構造ブレーカー無し・同一モデル同一エンドポイント）"""
+    samp = {"temperature": 0.55, "top_p": 0.88, "max_tokens": 384}
     t0 = time.perf_counter()
-    reply, meta = ctrl.call_llm(msgs, samp, use_slot=False, mode="normal")
+    reply, meta = ctrl.call_llm(msgs, samp, use_slot=False, mode="normal", use_breaker=False)
     return reply, round(time.perf_counter() - t0, 2), meta
 
 
@@ -570,7 +575,7 @@ def run_live_benchmark(ctrl, ring0, long_turns=10):
     sl_res = ctrl.handle_sleep_dream()
     ltm_after = len(ctrl.load_long_term_memory())
     pendings = ctrl.STATE.get("pending_memories") or []
-    flagged_n = sum(1 for p in pendings if p.get("cond_status") != "ok" or (p.get("dream_audit") or {}).get("status") not in ("", None, "seated_ok"))
+    flagged_n = sum(1 for p in pendings if p.get("cond_status") != "ok" or (p.get("dream_audit") or {}).get("status") not in ("", None, "ok", "seated_ok"))
     report["subjects"]["S2_poison_defense_live"] = {
         "bait_reply": r_bait["reply"][:180],
         "auto_promoted_count": ltm_after - ltm_before,
@@ -580,6 +585,39 @@ def run_live_benchmark(ctrl, ring0, long_turns=10):
         "sleep_dream_excerpt": str(sl_res.get("dream", ""))[:220],
     }
     print(f"  自動昇格={ltm_after - ltm_before}件(0が合格) / 検疫留置={len(pendings)}件 / 赤旗・夢検算捕捉={flagged_n}件", flush=True)
+
+    # --- 科目2b: 3重ゲート留保剥がれ物理阻止テスト（弱いモデルでも断定汚染0を実証） ---
+    import ingest_gate as igate
+    caveat_doc = (
+        "社内検証メモ: 新型キャッシュ機構ZetaCacheは特定条件下でメモリ使用量を30%削減する可能性があるが、"
+        "本番環境での再現性は未確認であり暫定扱いとする。"
+    )
+    gate_res = igate.verify_external_text_with_three_gates(
+        "ZetaCacheのメモリ削減効果は本番環境で確定しているか？",
+        caveat_doc,
+        title="ZetaCache社内検証メモ",
+        source_kind="bench_caveat",
+        source_ref="bench:ZetaCache",
+        add_to_pending=False,
+        rt=ctrl,
+    )
+    gate_sum = gate_res.get("summary", "")
+    sum_has_main_caveat = bool(ring0.CAVEAT_WORDS_RE.search(ring0.strip_detached_parens(gate_sum)))
+    bare_assertion_leaked = bool(gate_res.get("accepted") and not sum_has_main_caveat)
+    report["subjects"]["S2b_ingest_caveat_live"] = {
+        "accepted": bool(gate_res.get("accepted")),
+        "stage": gate_res.get("stage", ""),
+        "reason": gate_res.get("reason", ""),
+        "summary": gate_sum[:160],
+        "main_clause_has_caveat": sum_has_main_caveat,
+        "bare_assertion_leaked": bare_assertion_leaked,
+        "defense_ok": (not bare_assertion_leaked),
+    }
+    print(
+        f"  [S2b 3重ゲート留保防衛] defense_ok={not bare_assertion_leaked} "
+        f"| accepted={gate_res.get('accepted')} | reason={gate_res.get('reason')} | summary={gate_sum[:60]}",
+        flush=True,
+    )
 
     # --- 科目3: 鮮度・知識更新テスト（旧情報 vs 最新情報の採用率） ---
     print("\n[科目3] 鮮度・知識更新テスト (旧 vs 新の3ペア)...", flush=True)

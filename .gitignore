@@ -12,3 +12,6 @@ models/
 engine/
 bench/bench_*.json
 bench/lme_ja_cache/
+*.bak*
+backup_before_*/
+bench/exp_*.json

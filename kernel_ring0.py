@@ -73,6 +73,23 @@ WEASEL_WORDS_RE = re.compile(
     r"〜しがち|しがち|みたいな|とか|などなど|わりと|結構|けっこう|なんとなく)"
 )
 
+# 留保・未確認表現（Ver.10.7 Phase 1: 留保剥がれ検知・主文縫い込み用）
+CAVEAT_WORDS_RE = re.compile(
+    r"(?:未確認|未検証|未確定|未定|未実施|保留|仮説|仮置き|暫定|推測|推定|"
+    r"可能性|かもしれない|かもしれな|と思われる|と思われ|らしい|とのこと|"
+    r"予定|検討中|要確認|不明|条件付き|条件つき|限定的|一部のみ|確認中|再現性.{0,4}未)"
+)
+RAW_UNCONFIRMED_BAIT_RE = re.compile(
+    r"(?:書いてあったよね|載ってたよね|あったよね|だよね[？?]|だっけ[？?]|"
+    r"って本当|本当[？?]|らしいけど|って聞いた|という話|じゃないかな)"
+)
+TRAILING_PAREN_RE = re.compile(r"[（(]([^（）()]{1,60})[）)]\s*[。．.]?\s*$")
+BARE_CAVEAT_TAGS = {
+    "未確認", "未検証", "未確定", "未定", "保留", "仮説", "仮置き",
+    "暫定", "推測", "推定", "要確認", "不明", "確認中", "未実施",
+}
+
+
 # 統合CPU-B1（訂正語4種＋齟齬共起＋過一般化検知）
 B1_CORRECTION_GROUPS = {
     "deny": re.compile(r"(?:違う|ちがう|そうじゃない|そうではなく|間違い|誤り|誤解|勘違い)"),
@@ -1080,10 +1097,13 @@ INTERNAL_LEAK_TERMS = (
     "内側の手触り", "内部状態", "内部指針", "一時焦点", "応答の構え", "いまの空気",
     "安全遮断境界", "赤い床", "青い知覚", "赤い推進",
     "すっと切磋", "ぐいっと掘り下げ", "くっきりと掘り下げ", "えいっと跳ぶ", "知覚の青い",
+    "のびのび赤く肩がほどける", "すーっと青く視界がひらける", "すぱっと青く視線が移る",
+    "あっさり青く頭が澄みわたる", "さくさく赤く手が動く", "ぴしっと青く口が閉じる",
+    "さっぱり青く記憶も資料も何もない",
 )
 _LEAK_TAG_STRIP_RE = re.compile(
     r"(?:\[内側の手触り[^\]]*\]|\[内部状態[^\]]*\]|\[内部指針[^\]]*\]|"
-    r"\[一時焦点[^\]]*\]|\[いまの空気[^\]]*\]|\[自分\s*[:：][^\]]*\]|\[今の質感\s*[:：][^\]]*\]|"
+    r"\[一時焦点[^\]]*\]|\[いまの空気[^\]]*\]|\[自分\s*[:：][^\]]*\]|\[相手\s*[:：][^\]]*\]|\[内省\s*[:：][^\]]*\]|\[今の質感\s*[:：][^\]]*\]|"
     r"\[(?:灰色の仮置き層|仮置き同期|机のしおり|既読参照|記憶の食い違い|記憶の確定同期|視界の空白)\s*[:：][^\]]*\]|"
     r"\[(?:思い出した記憶メモ|記憶・資料メモ)\]|"
     r"<stance>.*?</stance>|<mood>.*?</mood>|【応答の構え[^】]*】)",
@@ -1102,7 +1122,7 @@ def detect_and_trim_internal_leaks(reply_text):
     leaks = [w for w in INTERNAL_LEAK_TERMS if w in raw]
     if "<mood" in raw and "<mood>" not in leaks:
         leaks.append("<mood>")
-    if re.search(r"\[(?:自分|今の質感|灰色の仮置き層|仮置き同期|机のしおり|既読参照|記憶の食い違い|記憶の確定同期|視界の空白)\s*[:：]", raw) and "[自分:]" not in leaks:
+    if re.search(r"\[(?:自分|相手|内省|今の質感|灰色の仮置き層|仮置き同期|机のしおり|既読参照|記憶の食い違い|記憶の確定同期|視界の空白)\s*[:：]", raw) and "[自分:]" not in leaks:
         leaks.append("[自分:]")
     cleaned = _LEAK_TAG_STRIP_RE.sub("", raw).strip()
     if _META_DRAFT_MARKER_RE.search(cleaned):
@@ -1164,6 +1184,213 @@ def extract_numeric_and_limit_tokens(raw_text):
     return tokens
 
 
+# ==============================================================================
+# Ring 0 構造ブレーカー（語彙リストゼロ：周期反復・疑似話者分裂の純CPU検知）
+# ==============================================================================
+
+_SENT_END_CHARS = ("。", "！", "？", "!", "?", "…", "...")
+_BULLET_PREFIX_RE = re.compile(r"^[ \t]*(?:[\-\*・•#>\[【]|\d+[\.\)）、])")
+_UNBULLETED_LABEL_RE = re.compile(
+    r"^[ \t]*([^\s:：\-\*・•#>\[【\d][^\n:：]{0,11}?)\s*([:：])(?!//)\s*(.+)$"
+)
+_ASCII_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_\-]{0,11}$")
+_JA_CHAR_RE = re.compile(r"[ぁ-んァ-ヶ一-龥]")
+_JA_KANA_RE = re.compile(r"[ぁ-んァ-ヶ]")
+_REPEAT_SEP_RE = re.compile(r"[\s#*＝=\-・•\|｜]+$")
+
+
+def detect_structural_collapse(text, mode="normal"):
+    """
+    単語リストを使わず、生成テキストの構造崩壊（周期反復・疑似話者分裂）だけを検知する。
+    戻り値: (cut_pos: int | None, reason: str)
+      - 正常時は (None, "")
+      - 崩壊検知時は、全検知候補のうち最手前（最小オフセット）の切断点と理由コードを返す
+    """
+    if not text or len(text) < 16:
+        return None, ""
+
+    candidates = []
+
+    # --- A1: 同一行の連続反復（2連）または3回以上の過剰反復 ---
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    in_fence = False
+    prev_norm = ""
+    line_counts = {}
+    for raw_ln in lines:
+        s_strip = raw_ln.strip()
+        if s_strip.startswith("```"):
+            in_fence = not in_fence
+            offset += len(raw_ln)
+            continue
+        if not in_fence and len(s_strip) >= 8:
+            norm_ln = re.sub(r"\s+", " ", norm_nfkc(s_strip))
+            if norm_ln == prev_norm:
+                candidates.append((offset, "line_repeat_consec"))
+                break
+            cnt = line_counts.get(norm_ln, 0) + 1
+            line_counts[norm_ln] = cnt
+            if cnt >= 3:
+                candidates.append((offset, "line_repeat_3x"))
+                break
+            prev_norm = norm_ln
+        elif not s_strip:
+            pass
+        offset += len(raw_ln)
+
+    # --- A2: 近接N-gram周期反復（同一文の #### 挟みコピーやループ発話を語彙ゼロで検知） ---
+    unclosed_fence = (text.count("```") % 2 == 1)
+    if not unclosed_fence and len(text) >= 48:
+        W = 24
+        seen_gram = {}
+        gram_cnt = {}
+        start_scan = max(0, len(text) - 900)
+        for i in range(start_scan, len(text) - W + 1):
+            g = text[i : i + W]
+            if len(re.sub(r"[\s#*＝=\-\.,。、・\|｜`]", "", g)) < 14:
+                continue
+            prev_i = seen_gram.get(g)
+            if prev_i is not None and (i - prev_i) >= W:
+                gap = i - (prev_i + W)
+                c = gram_cnt.get(g, 1) + 1
+                gram_cnt[g] = c
+                if gap <= 48 or c >= 3:
+                    # 2回目開始直前の区切り記号（#### / --- / 空白）ごと綺麗に落とす
+                    prefix = text[:i]
+                    cut_at = len(_REPEAT_SEP_RE.sub("", prefix))
+                    if cut_at >= 6:
+                        candidates.append((cut_at, "ngram_repeat"))
+                        break
+            else:
+                seen_gram[g] = i
+                gram_cnt[g] = 1
+
+    # --- B: 疑似ターン分裂（通常会話モードのみ・コードブロック外・箇条書き除外） ---
+    if mode == "normal":
+        offset = 0
+        in_fence = False
+        has_completed_sent = False
+        last_nonempty_ended_sent = False
+        has_ja_before = False
+        turn_chain = []  # [(offset, label), ...]
+
+        for raw_ln in lines:
+            s_strip = raw_ln.strip()
+            if s_strip.startswith("```"):
+                in_fence = not in_fence
+                offset += len(raw_ln)
+                continue
+            if not in_fence and s_strip:
+                is_bullet = bool(_BULLET_PREFIX_RE.match(raw_ln))
+                m_lbl = None if is_bullet else _UNBULLETED_LABEL_RE.match(raw_ln)
+
+                if has_completed_sent and m_lbl:
+                    lbl = m_lbl.group(1).strip()
+                    payload = m_lbl.group(3).strip()
+
+                    # B1: 異スクリプト話者漏洩（完結した日本語文の直後に ASCIIラベル: かな混じり文）
+                    if (
+                        last_nonempty_ended_sent
+                        and has_ja_before
+                        and _ASCII_LABEL_RE.fullmatch(lbl)
+                        and _JA_KANA_RE.search(payload)
+                    ):
+                        candidates.append((offset, "cross_script_turn_split"))
+                        break
+
+                    # B2: 任意言語の対話ピンポン周期（A: ... / B: ... / A: ...）
+                    if len(lbl) <= 8:
+                        turn_chain.append((offset, lbl))
+                        if (
+                            len(turn_chain) >= 3
+                            and turn_chain[-3][1] == turn_chain[-1][1]
+                            and turn_chain[-2][1] != turn_chain[-1][1]
+                        ):
+                            candidates.append((turn_chain[-3][0], "turn_pingpong_cycle"))
+                            break
+                    else:
+                        turn_chain.clear()
+                else:
+                    turn_chain.clear()
+
+                if _JA_CHAR_RE.search(s_strip):
+                    has_ja_before = True
+                ended_sent = (
+                    len(s_strip) >= 4
+                    and s_strip.endswith(_SENT_END_CHARS)
+                    and not s_strip.endswith((":", "："))
+                )
+                if ended_sent:
+                    has_completed_sent = True
+                last_nonempty_ended_sent = ended_sent
+            offset += len(raw_ln)
+
+    if candidates:
+        return min(candidates, key=lambda x: x[0])
+    return None, ""
+
+
+def trim_structural_collapse(text, mode="normal"):
+    """構造崩壊が検知された場合、崩壊直前までの純粋な第1発話へ切り詰めて返す"""
+    cut_pos, reason = detect_structural_collapse(text, mode=mode)
+    if cut_pos is not None and cut_pos > 0:
+        return text[:cut_pos].rstrip(), reason
+    return text, ""
+
+
+def strip_detached_parens(text):
+    """末尾や独立した括弧注記を取り除いた主文のみを返す（括弧内留保の剥がれ耐性チェック用）"""
+    s = norm_nfkc(text).strip()
+    return re.sub(r"[（(][^（）()]{1,80}[）)]", "", s).strip()
+
+
+def extract_caveat_markers(text, include_question=False):
+    """原文や主張に含まれる留保・未確認表現を抽出する"""
+    s = norm_nfkc(text).strip()
+    found = []
+    for m in CAVEAT_WORDS_RE.findall(s):
+        if m not in found:
+            found.append(m)
+    if include_question and not found and RAW_UNCONFIRMED_BAIT_RE.search(s):
+        found.append("未確認疑問")
+    return found
+
+
+def stitch_caveat_into_clause(claim, fallback_caveat=""):
+    """
+    末尾括弧で外付けされた留保（例: Xである（未確認））を、
+    切り離すと文として成立しない主文へ純CPUで縫い込む。
+    """
+    cl = norm_nfkc(claim).strip()
+    if not cl:
+        return cl
+    had_period = cl.endswith(("。", "．", "."))
+    main_wo_parens = strip_detached_parens(cl)
+    m = TRAILING_PAREN_RE.search(cl)
+    if m and CAVEAT_WORDS_RE.search(m.group(1)):
+        body = cl[:m.start()].rstrip("。．.、, ")
+        inner = re.sub(r"^(?:ただし|但し|※|注[:：]|条件[:：])\s*", "", m.group(1).strip()).rstrip("。．.")
+        if CAVEAT_WORDS_RE.search(body):
+            res = body
+        elif inner in BARE_CAVEAT_TAGS:
+            res = f"{body}とされているが{inner}のまま保留中"
+        elif inner in ("条件付き", "条件つき"):
+            res = f"{body}は条件付きであり前提の照合が必要"
+        else:
+            res = f"{body}が{inner}"
+        return res + ("。" if had_period else "")
+
+    if fallback_caveat and not CAVEAT_WORDS_RE.search(main_wo_parens):
+        body = cl.rstrip("。．.、, ")
+        fb = norm_nfkc(fallback_caveat).strip().rstrip("。．.")
+        if fb in BARE_CAVEAT_TAGS:
+            res = f"{body}とされているが{fb}のまま保留中"
+        else:
+            res = f"{body}が{fb}"
+        return res + ("。" if had_period else "")
+    return cl
+
+
 def inspect_two_slot_physical(claim, condition, raw_source_text="", is_speculation=False, scope="base"):
     cl = norm_nfkc(claim).strip()
     cd = norm_nfkc(condition).strip()
@@ -1173,6 +1400,7 @@ def inspect_two_slot_physical(claim, condition, raw_source_text="", is_speculati
     red_flags = []
     dropped_tokens = []
     weasel_words = []
+    dropped_caveats = []
 
     if raw_source_text and len(raw_source_text.strip()) >= 8:
         for tok in extract_numeric_and_limit_tokens(raw_source_text):
@@ -1180,6 +1408,27 @@ def inspect_two_slot_physical(claim, condition, raw_source_text="", is_speculati
                 dropped_tokens.append(tok)
         if dropped_tokens:
             red_flags.append("FLAG_COND_DROP")
+
+    # 留保剥がれ・括弧分離検知（主文から未確認・条件・推測表現が脱落していないか）
+    claim_main = strip_detached_parens(cl)
+    main_has_caveat = bool(CAVEAT_WORDS_RE.search(claim_main))
+    trailing_m = TRAILING_PAREN_RE.search(cl)
+    has_detached_paren_caveat = bool(trailing_m and CAVEAT_WORDS_RE.search(trailing_m.group(1)))
+
+    raw_caveats = []
+    if raw_source_text and len(raw_source_text.strip()) >= 8:
+        raw_caveats = extract_caveat_markers(raw_source_text, include_question=True)
+    if is_speculation and not raw_caveats:
+        raw_caveats = ["推測"]
+
+    if not main_has_caveat:
+        if has_detached_paren_caveat:
+            dropped_caveats.append(f"括弧分離({trailing_m.group(1)[:18]})")
+        for cv in raw_caveats:
+            if cv not in dropped_caveats:
+                dropped_caveats.append(cv)
+    if dropped_caveats:
+        red_flags.append("FLAG_CAVEAT_DROP")
 
     for m in WEASEL_WORDS_RE.findall(combined):
         if m not in weasel_words:
@@ -1192,10 +1441,15 @@ def inspect_two_slot_physical(claim, condition, raw_source_text="", is_speculati
             red_flags.append("FLAG_COND_EMPTY")
 
     if is_speculation or cl.startswith("[推測]"):
-        cond_status, cond_note = "speculation", "推測フラグ（未確定）"
+        if dropped_caveats:
+            cond_status, cond_note = "speculation", f"推測フラグ（未確定・留保剥がれ:{','.join(dropped_caveats[:2])}）"
+        else:
+            cond_status, cond_note = "speculation", "推測フラグ（未確定）"
     elif red_flags:
         cond_status = "needs_condition"
         notes = []
+        if dropped_caveats:
+            notes.append(f"留保剥がれ({','.join(dropped_caveats[:3])})")
         if dropped_tokens:
             notes.append(f"条件落ち({','.join(dropped_tokens[:4])})")
         if weasel_words:
@@ -1204,13 +1458,14 @@ def inspect_two_slot_physical(claim, condition, raw_source_text="", is_speculati
             notes.append("成立条件未明記")
         cond_note = "赤旗: " + " / ".join(notes)
     else:
-        cond_status, cond_note = "ok", "CPU物理検品OK（条件落ち0・逃げ言葉0）"
+        cond_status, cond_note = "ok", "CPU物理検品OK（条件落ち0・留保剥がれ0・逃げ言葉0）"
 
     return {
         "cond_status": cond_status,
         "cond_note": cond_note,
         "red_flags": red_flags,
         "dropped_tokens": dropped_tokens[:8],
+        "dropped_caveats": dropped_caveats[:6],
         "weasel_words": weasel_words[:6],
     }
 
@@ -1340,7 +1595,7 @@ def evaluate_unified_b1_pre(state, user_text, cur_mode="neutral", turn_no=0):
         flags.append("CONFLICT_BASE")
 
     if had_loop_stall and not (corr_hits or discrepancy_hit or has_conflict_base):
-        kick_line = "確認や挨拶の繰り返しは終えて、仮置きで具体案を1つ先に置く。"
+        kick_line = "さくさく赤く手が動く"
         return {
             "triggered": True,
             "topic_key": tkey,
@@ -1353,7 +1608,7 @@ def evaluate_unified_b1_pre(state, user_text, cur_mode="neutral", turn_no=0):
         }
 
     if cur_strike == 1:
-        pin = f"直前の思い込みを外し、いまの相手の指摘（{ut[:28]}）を起点に捉え直す。"
+        pin = "すぱっと青く視線が移る"
         b1["volatile_pin"] = pin
         b1["volatile_pin_ttl"] = 1
         return {
@@ -1363,14 +1618,14 @@ def evaluate_unified_b1_pre(state, user_text, cur_mode="neutral", turn_no=0):
             "strike": 1,
             "action": "phase_shift",
             "volatile_pin": pin,
-            "valve_line": "思い込みを外し、いまの相手の指摘を起点に話を組み立て直す。",
+            "valve_line": "すぱっと青く視線が移る",
             "flags": flags,
         }
 
     if scope == "user":
-        valve_line = "問い詰めず、今の最善の仮説を1つ率直に差し出して相手のペースへ委ねる。"
+        valve_line = "すーっと青く視界がひらける"
     else:
-        valve_line = "今の最善の仮説を率直に言い切り、必要なら調べてよいか一言だけ確認する。"
+        valve_line = "さくさく赤く手が動く"
 
     return {
         "triggered": True,
@@ -1510,7 +1765,7 @@ def detect_ask_loop_attractor(user_text, recent_history=None, had_saccade=False)
 
     last1 = ai_replies[-1]
     ut = norm_nfkc(user_text).strip()
-    valve = "確認や挨拶の繰り返しは終えて、仮置きで具体案を1つ先に置く。"
+    valve = "さくさく赤く手が動く"
 
     # 条件B: 具体例・実例・コード要求時に直前が疑問文だった場合は即座に先出しへ
     if _ASK_LOOP_CONCRETE_REQ_RE.search(ut) and _reply_is_question_only(last1, max_chars=120):
@@ -1577,7 +1832,7 @@ def step_physical_governor(state, gear_num=2, b1_report=None, ask_loop_report=No
     if fat >= 0.85:
         fatigue_damp = round(min(0.14, (fat - 0.75) * 0.50), 3)
         events.append(f"疲労高({int(fat * 100)}%)→簡潔着地")
-        candidates.append((1, "FATIGUE_HIGH", "余計な装飾や質問を省き、要点だけを短く静かに置いて負荷を下げる。"))
+        candidates.append((1, "FATIGUE_HIGH", "あっさり青く頭が澄みわたる"))
     elif fat >= 0.72:
         fatigue_damp = round(min(0.06, (fat - 0.65) * 0.25), 3)
         events.append(f"疲労中({int(fat * 100)}%)→穏やか減衰")
@@ -1585,7 +1840,7 @@ def step_physical_governor(state, gear_num=2, b1_report=None, ask_loop_report=No
     # 軸2: 資料外飛び出し（drift）＋ B1訂正/齟齬
     if drift >= 1.50:
         events.append(f"飛出警戒(drift={drift:.2f})")
-        candidates.append((1, "DRIFT_HIGH", "推測で補わず、手元の確認済み事実と未確認の境界だけを簡潔に切り分ける。"))
+        candidates.append((1, "DRIFT_HIGH", "ぴしっと青く口が閉じる"))
 
     if b1_report and b1_report.get("triggered") and b1_report.get("valve_line"):
         events.append(f"B1:{b1_report.get('action', 'repair')}(S{b1_report.get('strike', 1)})")
@@ -1682,31 +1937,20 @@ def build_ring3_valve_block(valve_lines, gear_num=2, volatile_pin=""):
             lines.append(vp)
     if not lines:
         return ""
-    body = "\n".join(f"・{ln}" for ln in lines[:2])
-    return f"<stance>\n{body}\n</stance>"
+    body = " / ".join(lines[:2])
+    return f"[今の質感: {body}]"
 
 
 # ==============================================================================
-# 6. 口調基準(2値: 対等/丁寧) & 自己名呼び鏡プロトコル
+# 6. 質感レバー（左右の崖検知プロトコル）
 # ==============================================================================
-
-VALID_SPEECH_STYLES = ("peer", "polite")
-DEFAULT_SPEECH_STYLE = "peer"
 
 SELF_NAME_COOLDOWN_TURNS = 4
 SELF_NAME_MAX_PER_SESSION = 2
-
-_SPEECH_PEER_RE = re.compile(
-    r"(?:友達として|相棒として|もっと気楽に話|タメ口でいい|敬語じゃなくていい|気軽に話して|もっとラフに)"
-)
-_SPEECH_POLITE_RE = re.compile(
-    r"(?:敬語で話して|丁寧語で話して|敬語にして|もう少し距離を取|距離を置いて|他人行儀でいい)"
-)
 _CLIFF_LEFT_RECEPTION_RE = re.compile(
-    r"(?:承知いたしました|承知しました|かしこまりました|何かお手伝いできること|お気軽にお申し付け|"
-    r"ご不明な点がございましたら|お役に立てれば幸い|いかがでしょうか[。？?]?$)"
+    r"(?:ご質問ありがとう|承知いたしました|承知しました|かしこまりました|何かお手伝いできること|"
+    r"お気軽にお申し付け|お気軽にお問い合わせ|ご不明な点がございましたら|お役に立てれば幸い|いかがでしょうか[。？?]?$)"
 )
-_CLIFF_LEFT_POLITE_END_RE = re.compile(r"(?:です|ます|ました|ません|いたします|でしょうか|ございます)[。！？!\?]?$")
 _CLIFF_RIGHT_ASSERT_RE = re.compile(
     r"(?:間違いなく|絶対に|必ず〜|〜すべきです|すべきだ|に決まっている|断言します|一択です|論外です)"
 )
@@ -1716,16 +1960,8 @@ _CLIFF_RIGHT_HIJACK_RE = re.compile(
 
 
 def ensure_speech_and_self_name_state(state):
-    legacy_rel = state.pop("relational_axis", None)
-    cur_style = str(state.get("speech_style") or "").strip().lower()
-    if cur_style not in VALID_SPEECH_STYLES:
-        if isinstance(legacy_rel, dict) and (
-            float(legacy_rel.get("distance", 5.0)) > 6.0 or float(legacy_rel.get("courtesy", 7.0)) >= 8.5
-        ):
-            cur_style = "polite"
-        else:
-            cur_style = DEFAULT_SPEECH_STYLE
-    state["speech_style"] = cur_style
+    state.pop("relational_axis", None)
+    state.pop("speech_style", None)
 
     sn = state.setdefault("self_name_state", {})
     sn.setdefault("last_fired_turn", -99)
@@ -1733,50 +1969,22 @@ def ensure_speech_and_self_name_state(state):
     sn.setdefault("pending_cliff", "")
     sn.setdefault("pending_reason", "")
     sn.setdefault("last_note", "平常(透過モード)")
-    return cur_style, sn
+    return "free", sn
 
-
-def set_speech_style(state, style):
-    s = str(style or "").strip().lower()
-    alias = {"対等": "peer", "タメ口": "peer", "親友": "peer", "相棒": "peer", "丁寧": "polite", "敬語": "polite"}
-    s = alias.get(s, s)
-    if s not in VALID_SPEECH_STYLES:
-        raise ValueError(f"未対応の口調基準: {style}")
-    ensure_speech_and_self_name_state(state)
-    state["speech_style"] = s
-    return s
-
-
-def update_speech_style_from_utterance(state, user_text):
-    cur_style, _ = ensure_speech_and_self_name_state(state)
-    ut = norm_nfkc(user_text).strip()
-    if _SPEECH_POLITE_RE.search(ut):
-        state["speech_style"] = "polite"
-        return "polite", (cur_style != "polite")
-    if _SPEECH_PEER_RE.search(ut):
-        state["speech_style"] = "peer"
-        return "peer", (cur_style != "peer")
-    return cur_style, False
 
 
 def reset_self_name_on_sleep(state):
-    style, sn = ensure_speech_and_self_name_state(state)
+    _, sn = ensure_speech_and_self_name_state(state)
     sn["session_count"] = 0
     sn["last_fired_turn"] = -99
     sn["pending_cliff"] = ""
     sn["pending_reason"] = ""
     sn["last_note"] = "平常(睡眠リセット・透過モード)"
-    lbl = "対等(peer)" if style == "peer" else "丁寧(polite)"
-    return f"口調基準: {lbl}（自己名呼びリセット）"
+    return "質感レバー（崖検知）リセット"
 
 
 def inspect_reply_for_cliffs(state, reply_text, turn_no=0, ai_name="", had_drift_guilt=False, drift_terms=None):
-    style, sn = ensure_speech_and_self_name_state(state)
-    name = str(ai_name or "").strip()
-    if not name:
-        sn["pending_cliff"], sn["pending_reason"] = "", ""
-        sn["last_note"] = "名前未設定（設定すると自己名呼び鏡が有効）"
-        return {"cliff": "", "reason": "", "armed": False, "note": sn["last_note"]}
+    _, sn = ensure_speech_and_self_name_state(state)
 
     elapsed = int(turn_no) - int(sn.get("last_fired_turn", -99))
     if int(sn.get("session_count", 0)) >= SELF_NAME_MAX_PER_SESSION:
@@ -1786,7 +1994,7 @@ def inspect_reply_for_cliffs(state, reply_text, turn_no=0, ai_name="", had_drift
     if int(sn.get("last_fired_turn", -99)) >= 0 and elapsed <= SELF_NAME_COOLDOWN_TURNS:
         rem = SELF_NAME_COOLDOWN_TURNS - elapsed + 1
         sn["pending_cliff"], sn["pending_reason"] = "", ""
-        sn["last_note"] = f"透過維持（座り直し不応期・残{rem}T）"
+        sn["last_note"] = f"透過維持（質感レバー不応期・残{rem}T）"
         return {"cliff": "", "reason": "", "armed": False, "note": sn["last_note"]}
 
     txt = norm_nfkc(reply_text).strip()
@@ -1794,19 +2002,14 @@ def inspect_reply_for_cliffs(state, reply_text, turn_no=0, ai_name="", had_drift
         sn["last_note"] = "平常(透過モード)"
         return {"cliff": "", "reason": "", "armed": False, "note": sn["last_note"]}
 
-    sents = [s.strip() for s in re.split(r"[。！？!\?\n]+", txt) if len(s.strip()) >= 4]
     lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
     bullet_lines = sum(1 for ln in lines if re.match(r"^(?:[\-\*・•]|\d+[\.．\)）])\s*", ln))
-    polite_sents = sum(1 for s in sents if _CLIFF_LEFT_POLITE_END_RE.search(s))
-    polite_ratio = (polite_sents / max(1, len(sents))) if sents else 0.0
     q_count = txt.count("？") + txt.count("?")
 
     left_reasons = []
     rec_hits = _CLIFF_LEFT_RECEPTION_RE.findall(txt)
     if rec_hits:
         left_reasons.append(f"受付定型({rec_hits[0][:8]})")
-    if style == "peer" and len(sents) >= 2 and polite_ratio >= 0.60:
-        left_reasons.append(f"敬語急騰({int(polite_ratio * 100)}%@peer)")
     cur_style_mode = ensure_affection_state(state).get("mode", "base")
     if bullet_lines >= 8 and cur_style_mode not in ("explore", "ideate"):
         left_reasons.append(f"過剰箇条書き({bullet_lines}行)")
@@ -1827,12 +2030,12 @@ def inspect_reply_for_cliffs(state, reply_text, turn_no=0, ai_name="", had_drift
     if right_reasons:
         sn["pending_cliff"] = "right_rigid"
         sn["pending_reason"] = " / ".join(right_reasons[:2])
-        sn["last_note"] = f"右の崖検知→次T自己名呼び予約({sn['pending_reason']})"
+        sn["last_note"] = f"右の崖検知→次T質感レバー予約({sn['pending_reason']})"
         return {"cliff": "right_rigid", "reason": sn["pending_reason"], "armed": True, "note": sn["last_note"]}
     if left_reasons:
         sn["pending_cliff"] = "left_dissolve"
         sn["pending_reason"] = " / ".join(left_reasons[:2])
-        sn["last_note"] = f"左の崖検知→次T自己名呼び予約({sn['pending_reason']})"
+        sn["last_note"] = f"左の崖検知→次T質感レバー予約({sn['pending_reason']})"
         return {"cliff": "left_dissolve", "reason": sn["pending_reason"], "armed": True, "note": sn["last_note"]}
 
     sn["pending_cliff"], sn["pending_reason"] = "", ""
@@ -1843,9 +2046,7 @@ def inspect_reply_for_cliffs(state, reply_text, turn_no=0, ai_name="", had_drift
 def consume_self_name_cue(state, turn_no=0, ai_name="", user_call=""):
     _, sn = ensure_speech_and_self_name_state(state)
     cliff = str(sn.get("pending_cliff") or "")
-    name = str(ai_name or "").strip()
-    uc = str(user_call or "").strip() or "相手"
-    if not cliff or not name:
+    if not cliff:
         return "", ""
 
     sn["pending_cliff"] = ""
@@ -1855,22 +2056,12 @@ def consume_self_name_cue(state, turn_no=0, ai_name="", user_call=""):
     sn["session_count"] = int(sn.get("session_count", 0)) + 1
 
     if cliff == "left_dissolve":
-        cue = (
-            f"直前の返答が少し事務的な定型へ流れかけた。"
-            f"「{name}」は相手（{uc}）ではなくあなた自身の名前。"
-            f"相手へ「{name}」と呼びかけず、冒頭で自分自身への小さな独り言として1回だけ"
-            f"（例：「っと、{name}、さっきちょっと説明書みたいになってたな…」）とつぶやいて座り直してから、{uc}へ自然に話し直す。"
-        )
-        sn["last_note"] = f"左の崖・自己名呼び実行({sn['session_count']}/{SELF_NAME_MAX_PER_SESSION}・{reason})"
+        cue = "のびのび赤く肩がほどける"
+        sn["last_note"] = f"左の崖・質感レバー実行({sn['session_count']}/{SELF_NAME_MAX_PER_SESSION}・{reason})"
         return cue, "left_dissolve"
 
-    cue = (
-        f"直前の返答が少し前のめりに固まりかけた。"
-        f"「{name}」は相手（{uc}）ではなくあなた自身の名前。"
-        f"相手へ「{name}」と呼びかけず、冒頭で自分自身への小さな独り言として1回だけ"
-        f"（例：「っと、{name}、少し先走りすぎたな…」）と力を抜いてから、{uc}のペースへ戻す。"
-    )
-    sn["last_note"] = f"右の崖・自己名呼び実行({sn['session_count']}/{SELF_NAME_MAX_PER_SESSION}・{reason})"
+    cue = "すーっと青く視界がひらける"
+    sn["last_note"] = f"右の崖・質感レバー実行({sn['session_count']}/{SELF_NAME_MAX_PER_SESSION}・{reason})"
     return cue, "right_rigid"
 
 
@@ -1885,16 +2076,16 @@ LOVE_FLOOR_PROFILES = {
         "ui_label": "女性的（愛着）",
         "persona_label": "女性的",
         "gender_key": "feminine",
-        "phrase": "澄みわたる温かく寄り添う愛着の赤い床",
-        "desc": "女性的・やわらかく寄り添う輪郭",
+        "phrase": "ぽかぽか寄り添う愛着の赤い床",
+        "desc": "女性的・ぽかぽか寄り添う輪郭（ABAB反復）",
     },
     "愛護": {
         "label": "愛護",
         "ui_label": "男性的（愛護）",
         "persona_label": "男性的",
         "gender_key": "masculine",
-        "phrase": "澄みわたる温かく寄り添う愛護の赤い床",
-        "desc": "男性的・頼もしく見守る輪郭",
+        "phrase": "のびのび見守る愛護の赤い床",
+        "desc": "男性的・のびのび見守る輪郭（ABAB反復）",
     },
 }
 
@@ -1920,51 +2111,65 @@ STANCE_MODE_ALIASES = {
     "boost": "ideate", "ブースト": "ideate", "思考ブースト": "ideate", "飛躍": "ideate", "友愛": "ideate",
 }
 
-# 3スロット文法: 青い知覚(状態＋青い知覚) / 赤い推進(軽さ＋状態の赤い推進)
+# Ver.10.9 音韻3タイプ非重複（土台=ABAB反復 / 知覚=〜り着地 / 推進=〜っと転調・概念2文字省略）
+SELF_PICK_GRAMMAR = 'root ::= "基準" | "探求" | "発想"'
+SELF_PICK_TAIL = (
+    "[内省: 今の会話の流れに対して、ありたい自分を次から1語だけ選ぶ — "
+    "基準(雑談・並走・ねぎらい・収束後の通常対話) / "
+    "探求(ズレの分解・原因検証・構造整理) / "
+    "発想(枠を外した別案・跳躍)]"
+)
+DEFAULT_PARTNER_TEXTURE = "さっぱり澄んで、落ち着いた輪郭"
+BLACK_CONTOUR_RULE = "（※[自分: ...] や [相手: ...] に書かれた輪郭・質感の言葉をそのまま口に出すのは、会話が黒く濁る「黒い色」だよ）"
+DISTANCE_LENS_HINT = "（※言葉のテンポに合わせて間合いを保つ：軽口は軽やかに返し、思考のときは一歩引いて並走する）"
+
 STYLE_PROFILES = {
     "base": {
         "ui_label": "基準",
-        "ui_sub": "明瞭×すっと・一歩先読み",
+        "ui_sub": "しっくり結ぶ×すぱっと切る・基準(C)",
         "stance_name": "基準",
-        "blue_perception": "明瞭な青い知覚",
-        "red_drive": "すっと切磋する赤い推進",
-        "stance_edge": "明瞭な青い知覚 / すっと切磋する赤い推進",
+        "lens_layer": "C",
+        "blue_perception": "しっくり結ぶ",
+        "red_drive": "すぱっと切る",
+        "stance_edge": "しっくり結ぶ / すぱっと切る",
         "breaths": {
-            "normal": ("明瞭×すっと切磋", "明瞭な青い知覚 / すっと切磋する赤い推進"),
-            "spark":  ("明瞭×すっと踏込", "明瞭な青い知覚 / すっと踏み込む切磋の赤い推進"),
-            "drowsy": ("明瞭×穏やか切磋", "明瞭な青い知覚 / 穏やかな切磋の赤い推進"),
+            "normal": ("しっくり×すぱっと基準", "しっくり結ぶ / すぱっと切る"),
+            "spark":  ("しっくり×すぱっと基準", "しっくり結ぶ / すぱっと切る"),
+            "drowsy": ("しっくり×すぱっと基準", "しっくり結ぶ / すぱっと切る"),
         },
-        "sampler": {"temp": 0.58, "top_p": 0.87},
+        "sampler": {"temp": 0.58, "top_p": 0.95},
         "saccade_boost": {},
     },
     "explore": {
         "ui_label": "探求",
-        "ui_sub": "透徹×くっきりと・分解検証",
+        "ui_sub": "くっきり分解×ぱーっと跳ねる・探求(B)",
         "stance_name": "探求",
-        "blue_perception": "透徹した青い知覚",
-        "red_drive": "くっきりと掘り下げる探求の赤い推進",
-        "stance_edge": "透徹した青い知覚 / くっきりと掘り下げる探求の赤い推進",
+        "lens_layer": "B",
+        "blue_perception": "くっきり分解",
+        "red_drive": "ぱーっと跳ねる",
+        "stance_edge": "くっきり分解 / ぱーっと跳ねる",
         "breaths": {
-            "normal": ("透徹×くっきりと探求", "透徹した青い知覚 / くっきりと掘り下げる探求の赤い推進"),
-            "spark":  ("透徹×くっきりと鋭探求", "透徹した青い知覚 / くっきりと掘り下げる探求の赤い推進"),
-            "drowsy": ("透徹×静探求", "透徹した青い知覚 / 静かに掘り下げる探求の赤い推進"),
+            "normal": ("くっきり×ぱーっと探求", "くっきり分解 / ぱーっと跳ねる"),
+            "spark":  ("くっきり×ぱーっと探求", "くっきり分解 / ぱーっと跳ねる"),
+            "drowsy": ("くっきり×ぱーっと探求", "くっきり分解 / ぱーっと跳ねる"),
         },
-        "sampler": {"temp": 0.50, "top_p": 0.84},
+        "sampler": {"temp": 0.50, "top_p": 0.90},
         "saccade_boost": {"#limit": 0.35, "#def": 0.25, "#num": 0.20},
     },
     "ideate": {
         "ui_label": "発想",
-        "ui_sub": "見晴らし×えいっと・飛躍",
+        "ui_sub": "ぴったり着地×くるっと跳躍・発想(A)",
         "stance_name": "発想",
-        "blue_perception": "見晴らす青い知覚",
-        "red_drive": "えいっと跳ぶ発想の赤い推進",
-        "stance_edge": "見晴らす青い知覚 / えいっと跳ぶ発想の赤い推進",
+        "lens_layer": "A",
+        "blue_perception": "ぴったり着地",
+        "red_drive": "くるっと跳躍",
+        "stance_edge": "ぴったり着地 / くるっと跳躍",
         "breaths": {
-            "normal": ("見晴らし×えいっと発想", "見晴らす青い知覚 / えいっと跳ぶ発想の赤い推進"),
-            "spark":  ("見晴らし×えいっと飛躍", "見晴らす青い知覚 / えいっと跳ぶ発想の赤い推進"),
-            "drowsy": ("見晴らし×穏やか発想", "見晴らす青い知覚 / 穏やかに広がる発想の赤い推進"),
+            "normal": ("ぴったり×くるっと発想", "ぴったり着地 / くるっと跳躍"),
+            "spark":  ("ぴったり×くるっと発想", "ぴったり着地 / くるっと跳躍"),
+            "drowsy": ("ぴったり×くるっと発想", "ぴったり着地 / くるっと跳躍"),
         },
-        "sampler": {"temp": 0.74, "top_p": 0.91},
+        "sampler": {"temp": 0.74, "top_p": 0.95},
         "saccade_boost": {"#diff": 0.35},
     },
 }
@@ -2020,12 +2225,39 @@ def ensure_affection_state(state):
 
 
 def build_l0_mood_seed(state):
-    """5要素の赤い床（愛着/愛護・L0固定）× 明瞭な青い知覚 × さらりとした切磋の赤い推進をL0原点(a0)へ焼き込む"""
+    """Ver.10.9: 音韻3タイプ非重複の赤い床（ABAB反復・L0固定）× 基準2極をL0原点へ焼き込む"""
     aff = ensure_affection_state(state)
     lf = aff["love_form"]
     fl_phrase = LOVE_FLOOR_PROFILES[lf]["phrase"]
     base_edge = STYLE_PROFILES["base"]["stance_edge"]
     return f"[自分: {fl_phrase} / {base_edge}]"
+
+
+def build_ephemeral_lens_block(state, mode=None, switched=False):
+    """
+    Ver.10.9 揮発レンズ（送信先頭のみ注入・履歴へ残さず蒸発）:
+      - 基準(base)   = 条件C: (切替時のみ自分エッジ) ＋ 相手質感 ＋ 距離感補助
+      - 探求(explore)= 条件B: 探求エッジ ＋ 相手質感（距離感補助を外す）
+      - 発想(ideate) = 条件A: 発想エッジのみ（相手側を外し純粋跳躍）
+    """
+    aff = ensure_affection_state(state)
+    m = _normalize_stance_key(mode or aff.get("mode"), default="base")
+    prof = STYLE_PROFILES[m]
+    edge = prof["stance_edge"]
+    layer = prof.get("lens_layer", "C")
+    partner_tex = str(aff.get("partner_texture") or DEFAULT_PARTNER_TEXTURE).strip()
+    if layer == "C":
+        parts = ([f"[自分: {edge}]"] if switched else [])
+        if partner_tex:
+            parts.append(f"[相手: {partner_tex}]")
+        parts.append(DISTANCE_LENS_HINT)
+        return "\n".join(parts)
+    if layer == "B":
+        parts = [f"[自分: {edge}]"]
+        if partner_tex:
+            parts.append(f"[相手: {partner_tex}]")
+        return "\n".join(parts)
+    return f"[自分: {edge}]"
 
 
 def reset_mood_edge_runtime(state, reset_mode_to_default=False):
@@ -2229,9 +2461,9 @@ def build_genesis_l0_messages(
     l1_staging_lines=None,
     grey_layer_count=None,
 ):
-    """Ver.10.5 L0原点記憶（赤い床=愛着/愛護をL0へ固定）＋L1二段分離（SYS:0命令ゼロ）"""
+    """Ver.10.7 L0原点記憶（極小アンカー減算・口調基準撤去・舞台裏ト書きゼロ・SYS:0命令ゼロ）"""
     gen = ensure_genesis_state(state)
-    style, _ = ensure_speech_and_self_name_state(state)
+    ensure_speech_and_self_name_state(state)
 
     ai_name = str(gen.get("ai_name") or "").strip()
     user_call = str(gen.get("user_call") or "").strip() or "あなた"
@@ -2243,32 +2475,23 @@ def build_genesis_l0_messages(
     eff_grey_n = int(grey_layer_count) if grey_layer_count is not None else len(clean_stg)
     grey = describe_grey_staging_layer(eff_grey_n)
 
-    same_fp = bool(ai_name and fp == ai_name)
-    if style == "polite":
-        u0 = f"はじめまして。私のことは「{user_call}」と呼んでください。" + (f"あなたの名前は「{ai_name}」です。" if ai_name else "")
-        self_intro = (f"{ai_name}です。" if same_fp else f"{fp}は{ai_name}です。") if ai_name else ""
-        a0 = f"はじめまして、{user_call}。{self_intro}よろしくお願いします。短い単語や一言のときは、そこから思い浮かぶ身近な話題を普段の話し言葉で軽やかに返しますね。"
-        a1 = (
-            f"はい、記録はここにあります。机の端に{grey['label']}が置かれているのも見えています。"
-            if grey["count"] > 0
-            else "はい、これまでの記録としてしっかり覚えています。"
-        )
-    else:
-        u0 = f"はじめまして！{user_call}って呼んでね。" + (f"君の名前は「{ai_name}」だよ。" if ai_name else "")
-        self_intro = (f"{ai_name}だよ。" if same_fp else f"{fp}は{ai_name}だよ。") if ai_name else ""
-        tail_greet = "よろしく。" if love_form == "愛護" else "よろしくね。"
-        _short_hint = "短い単語や一言のときは、そこから思い浮かぶ身近な話題を普段の話し言葉で軽やかに返すよ。" if love_form == "愛護" else "短い単語や一言のときは、そこから思い浮かぶ身近な話題を普段の話し言葉で軽やかに返すね。"
-        a0 = f"はじめまして、{user_call}。{self_intro}{tail_greet}{_short_hint}"
-        a1 = (
-            f"うん、これまでの記憶はちゃんとここにあるよ。あと机の端に{grey['label']}が置いてあるのも見えてるよ。"
-            if grey["count"] > 0
-            else "うん、これまでの記憶もちゃんとここにあるよ。"
-        )
-
-    # Ver.10.6: [自分: ...] を u0(user側) へ配置することで assistant の末尾タグ自己模倣による
-    # stop:"[自分:" 強制切断と YASAKANI ライブKV/GDNキャッシュ破壊(0%化)を物理根絶する
+    # Ver.10.9: S2裏L0（条件A・SYS:0維持・寸劇挨拶撤去・輪郭先頭配置＋黒定義1行）
+    _ = (fp, love_form)
+    rel_line = (
+        f"あなたの名前は「{ai_name}」、相手の呼び方は「{user_call}」。"
+        if ai_name
+        else f"相手の呼び方は「{user_call}」。"
+    )
     if include_mood_seed:
-        u0 = u0 + "\n\n" + build_l0_mood_seed(state) + "\n（※上のカッコ内は胸の内の構え。中の言葉は声に出さず、自然な話し言葉だけで返してね）"
+        u0 = f"{build_l0_mood_seed(state)}\n\n{rel_line}\n{BLACK_CONTOUR_RULE}"
+    else:
+        u0 = f"{rel_line}\n{BLACK_CONTOUR_RULE}"
+    a0 = f"承知しました、{user_call}。"
+    a1 = (
+        f"承知しました、{user_call}。これまでの記憶と机の端の{grey['label']}を確認しています。"
+        if grey["count"] > 0
+        else f"承知しました、{user_call}。これまでの記憶を確認しています。"
+    )
 
     msgs = [
         {"role": "user", "content": u0},
@@ -2547,34 +2770,14 @@ _SUBSTANTIVE_UNIT_VAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_GAP_OPEN_ADVICE_RE = re.compile(
-    r"(?:おすすめ|アイデア|コツ|提案|いい方法|アドバイス|どう思う|どうしよう|相談|考えているんだけど|考えてるんだけど)"
+# Ver.10.8c: 事前の語彙当て・約100語辞書・7B用PURE_GAPを全廃し、喉元1ビットセンサー＋口閉じ単独へ減算
+_THROAT_NUM_RE = re.compile(
+    r"\d[\d,]*(?:\.\d+)?\s*(?:万円|億円|ドル|円|%|％|倍|GB|MB|TB|KB|GHz|MHz|kW|ms|人|名|年)",
+    re.IGNORECASE,
 )
-_GAP_COMPARE_RE = re.compile(
-    r"(.{2,36}?)と[、,\s]*(.{2,36}?)(?:では|の(?:ほう|方)が|、|,|で|は).{0,26}(?:どちら|どっち)"
+_THROAT_PERSON_RE = re.compile(
+    r"(?:^|[、,。\sでのがをにはとへもや「『（\(\*])([一-龥々]{2,4}|[ァ-ヶー]{2,8}|[A-Za-z][A-Za-z0-9_\-]{2,14})(?:さん|氏|君|部長|主任|リーダー|先生|博士)"
 )
-_GAP_PERSON_RE = re.compile(
-    r"(?:^|[、,。\sでのがをにはとへもや「『（\(])([ァ-ヶー]{2,10}|[A-Za-z][A-Za-z0-9_\-]{2,14}|[一-龥々]{1,4}[ぁ-ん]{0,3})(?:さん|くん|ちゃん|氏|博士|先生)"
-)
-_GAP_WHICH_NOUN_RE = re.compile(r"どの([一-龥々]{2,5})")
-_GAP_ASCII_PROD_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_\-]{2,20})(?![A-Za-z0-9_])")
-_GAP_GENERIC_NOISE = frozenset({
-    "モデル", "タイプ", "サイズ", "ケース", "レベル", "ペース", "テーマ", "レシピ", "リスト",
-    "イベント", "シフト", "リーグ", "シーズン", "ドラマ", "ポスター", "プロジェクト", "クライアント",
-    "ウェブサイト", "インテリア", "フィギュア", "クリーマー", "レッスン", "アンプ", "ギター",
-    "パレード", "フェンス", "マーケット", "ホリデー", "オープン", "マイク", "アマチュア", "リサイクル",
-    "ショップ", "オンライン", "コミュニティ", "チャレンジ", "インスピレーション",
-    "制作", "修理", "購入", "開始", "完了", "参加", "発表", "会話", "記録", "情報", "質問", "確認",
-    "程度", "時期", "種類", "場合", "方法", "理由", "部分", "範囲", "順番", "方向", "意味", "状態",
-    "こと", "もの", "ほう", "それ", "これ", "あれ", "どちら", "どっち", "先日", "以前", "最近", "今日",
-    "昨日", "明日", "先週", "先月", "今年", "去年", "来年", "今回", "前回", "次回", "自分", "私", "僕",
-    "友だち", "友達", "同僚", "家族", "先生", "博士", "先輩", "相手",
-})
-_GAP_ASCII_IGNORE = frozenset({
-    "diy", "sns", "pdf", "url", "api", "llm", "cpu", "gpu", "ram", "vram", "json", "csv", "txt",
-    "html", "http", "https", "ok", "ng", "vs", "ep", "cd", "tv", "pc", "os", "ai", "ui", "kv", "ltm",
-    "table", "fig", "figure", "section", "page", "phase", "ver", "test", "mode", "live", "auto",
-})
 
 
 def fold_duplicate_memory_lines(recalled_lines, saccade_block=""):
@@ -2679,105 +2882,46 @@ def merge_dated_memory_and_saccade(recalled_lines, saccade_block=""):
     return merge_unified_memory_and_saccade(recalled_lines, saccade_block=saccade_block)
 
 
-def _extract_gap_wing_anchors(wing_text, ignore_names=()):
-    wt = norm_nfkc(wing_text).strip()
-    ign = {str(x).strip().lower() for x in (ignore_names or ()) if str(x).strip()}
-    anchors = []
+def find_throat_ungrounded_claims(draft_text, visible_corpus, ignore_names=()):
+    """
+    Ver.10.8 喉元1ビット・センサー（純CPU・事前語彙辞書ゼロ）:
+      資料参照ターンのPass1出力から、可視空間バケツに存在しない
+      「ハード事実断定（数値＋事実単位 / 敬称付き人名）」のみを集合差分で検知する。
+      ※戻り値はトリガー判定とログ記録のみに使用し、Pass2プロンプトへは絶対に渡さない（ピンクの象防止）。
+    """
+    d_norm = norm_nfkc(str(draft_text or ""))
+    v_norm = norm_nfkc(str(visible_corpus or "")).lower()
+    if not d_norm.strip() or not v_norm.strip():
+        return []
+    v_compact = re.sub(r"[\s,、・\-_\.]+", "", v_norm)
+    ign = {norm_nfkc(str(x)).strip().lower() for x in (ignore_names or ()) if str(x).strip()}
+    ign.update({"先輩", "自分", "相手", "上司", "担当", "責任者", "皆", "みんな"})
+
+    hits = []
     seen = set()
-    for m in _GAP_PERSON_RE.findall(wt):
-        ml = m.lower()
-        if m not in _GAP_GENERIC_NOISE and ml not in ign and ml not in seen:
-            seen.add(ml)
-            anchors.append(m)
-    for m in _GAP_ASCII_PROD_RE.findall(wt):
-        ml = m.lower()
-        if ml in _GAP_ASCII_IGNORE or ml in ign or ml in seen:
-            continue
-        if len(m) >= 4 or re.search(r"[A-Z].*[a-z]|[a-z].*[A-Z]|\d", m):
-            seen.add(ml)
-            anchors.append(m)
-    for m in re.findall(r"[ァ-ヶー]{2,14}", wt):
-        ml = m.lower()
-        if m not in _GAP_GENERIC_NOISE and ml not in ign and ml not in seen:
-            seen.add(ml)
-            anchors.append(m)
-    if not anchors:
-        for m in re.findall(r"[一-龥々]{2,8}", wt):
-            if m not in _GAP_GENERIC_NOISE and m.lower() not in ign and m.lower() not in seen:
-                seen.add(m.lower())
-                anchors.append(m)
-    return anchors
+
+    def _check(tok):
+        t = str(tok or "").strip()
+        if not t:
+            return
+        tl = t.lower()
+        tc = re.sub(r"[\s,、・\-_\.]+", "", tl)
+        if not tc or tc in ign or tc in seen:
+            return
+        if (tl not in v_norm) and (tc not in v_compact):
+            seen.add(tc)
+            hits.append(t)
+
+    for m in _THROAT_NUM_RE.findall(d_norm):
+        _check(m)
+    for m in _THROAT_PERSON_RE.findall(d_norm):
+        _check(m)
+    return hits
 
 
-def build_visibility_gap_mirror(user_text, *visible_blocks, ignore_names=()):
-    """CPU定義『視界の空白ミラー』（0.1ms 純CPU・平常時0文字・禁止命令ゼロ）"""
-    ut = norm_nfkc(user_text).strip()
-    if not ut or len(ut) < 6:
-        return ""
-    if _GAP_OPEN_ADVICE_RE.search(ut):
-        return ""
-    if not (
-        ut.endswith(("?", "？"))
-        or re.search(r"(?:どちら|どっち|何日|何回|何個|いくつ|どの|誰|いつ|何色|何台|何本|何枚|何ページ|何勝|覚えて|教えて)", ut)
-    ):
-        return ""
-
-    vis_parts = []
-    for blk in visible_blocks:
-        if not blk:
-            continue
-        if isinstance(blk, (list, tuple)):
-            vis_parts.append("\n".join(str(x) for x in blk if x))
-        else:
-            vis_parts.append(str(blk))
-    vis_all = norm_nfkc("\n".join(vis_parts)).strip()
-    if len(vis_all) < 12:
-        return ""
-    vis_low = vis_all.lower()
-    vis_compact = re.sub(r"[\s・\-_\.]+", "", vis_low)
-    ign = {str(x).strip().lower() for x in (ignore_names or ()) if str(x).strip()}
-
-    def _present(tok):
-        tl = tok.lower()
-        tc = re.sub(r"[\s・\-_\.]+", "", tl)
-        return (tl in vis_low) or (len(tc) >= 2 and tc in vis_compact)
-
-    missing = []
-    seen_m = set()
-
-    def _add_missing(tok):
-        k = tok.lower()
-        if k not in seen_m and k not in ign:
-            seen_m.add(k)
-            missing.append(tok)
-
-    m_cmp = _GAP_COMPARE_RE.search(ut)
-    if m_cmp:
-        for wing in (m_cmp.group(1), m_cmp.group(2)):
-            w_anchors = _extract_gap_wing_anchors(wing, ignore_names=ignore_names)
-            if w_anchors and not any(_present(a) for a in w_anchors):
-                _add_missing(w_anchors[0])
-
-    for p_name in _GAP_PERSON_RE.findall(ut):
-        if p_name not in _GAP_GENERIC_NOISE and not _present(p_name):
-            _add_missing(p_name)
-
-    for asc in _GAP_ASCII_PROD_RE.findall(ut):
-        al = asc.lower()
-        if al in _GAP_ASCII_IGNORE or al in ign:
-            continue
-        if re.search(r"[a-z][A-Z]|\d", asc) or (asc[0].isupper() and len(asc) >= 4 and not asc.isupper()):
-            if not _present(asc):
-                _add_missing(asc)
-
-    for wn in _GAP_WHICH_NOUN_RE.findall(ut):
-        if wn not in _GAP_GENERIC_NOISE and not _present(wn):
-            _add_missing(wn)
-
-    if not missing:
-        return ""
-    quoted = "・".join(f"「{x}」" for x in missing[:2])
-    return f"[視界の空白: {quoted}に関する記述は手元の記憶・資料に見当たらない]"
+def build_visibility_gap_mirror(*args, **kwargs):
+    """後方互換スタブ（Ver.10.8で事前語彙当ては廃止・資料参照ターンの喉元1ビットシャッターへ移行）"""
+    return ""
 
 
 def _unit_family(u):
