@@ -15,3 +15,8 @@ bench/lme_ja_cache/
 *.bak*
 backup_before_*/
 bench/exp_*.json
+_old_backups/
+mitsume-engine/
+tools/
+起動_Gemma4.bat
+起動_YASAKANI.bat

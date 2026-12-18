@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ingest_gate.py — 半感情AI（減算認知OS）・汎用ハルシネーション遮断3重ゲート検疫エンジン (Ver.10.4)
+ingest_gate.py — 減算認知OS（Subtractive Cognitive OS）・汎用ハルシネーション遮断3重ゲート検疫エンジン (Ver.10.9)
 
 設計役割（飛躍②：夢のオマケから汎用外部データ検疫パイプラインへ独立昇格）:
   - 入力アダプタ（手元資料 / ローカルinbox / arXiv / Wikipedia / 任意テキスト・CSV・ログ）
@@ -113,7 +113,7 @@ def purge_temp_doc_store(rt=None):
 def _extract_strict_en_anchor_regexes(question_text, rt=None):
     """
     疑問文中の明確な英字固有名・技術識別子から単語境界正規表現リストを作る。
-    - 全大文字略語（例: PHOTON, GPU, LLM）は直後に英数字を一切許さない（PHOTON != PHOTONAI）
+    - 全大文字略語（例: CPU, GPU, LLM）は直後に英数字を一切許さない（CPU != CPUX）
     - 小文字を含む技術語（例: Lasso）は CamelCase 複合識別子（LassoFeatureSelection）の語頭境界も許容する
     """
     r = _rt(rt)

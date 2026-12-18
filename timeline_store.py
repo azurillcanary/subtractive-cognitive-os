@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-timeline_store.py — 半感情AI（減算認知OS）・統合タイムライン・ストア (Ver.10.4)
+timeline_store.py — 減算認知OS（Subtractive Cognitive OS）・統合タイムライン・ストア (Ver.10.9)
 
 設計原則:
   1. 記憶・知識・検証済み資料事実の3分割（memory / knowledge / record）を撤廃し、

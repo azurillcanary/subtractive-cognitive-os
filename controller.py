@@ -1,23 +1,15 @@
 import sys
 sys.dont_write_bytecode = True
 import base64
-import io
 import json
-import math
 import os
+import pathlib
 import re
-import shutil
-import ssl
-import subprocess
-import tempfile
 import threading
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-import xml.etree.ElementTree as ET
-from collections import Counter
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -25,6 +17,31 @@ import time
 import kernel_ring0 as ring0
 import timeline_store as tstore
 import ingest_gate as igate
+from web_ui import DEV_HTML_PAGE, HTML_PAGE
+from doc_ingest import (
+    APPENDIX_HEADING_RE,
+    CAPTION_START_RE,
+    LISTING_START_RE,
+    PAGE_NOISE_RE,
+    PAPER_DEF_HEADING_RE,
+    PAPER_LIMIT_HEADING_RE,
+    REFERENCES_HEADING_RE,
+    TAG_PATTERNS,
+    TOC_HEADER_RE,
+    _clean_heading,
+    _is_heading_line,
+    _is_toc_block,
+    _looks_like_code_line,
+    _looks_like_table_line,
+    _normalize_heading_key,
+    _repair_pdf_paragraph_lines,
+    _split_long_paragraph,
+    chunk_document_with_headings,
+    detect_pdf_backend,
+    detect_tags,
+    extract_text_from_pdf_bytes,
+    is_table_chunk,
+)
 
 ENGINE_BACKEND = os.environ.get("ENGINE_BACKEND", "llama_cpp").strip().lower()
 _DEFAULT_URLS_BY_BACKEND = {
@@ -60,12 +77,10 @@ RESEARCH_USER_AGENT = "SubtractiveCognitiveOS-ResearchLoop/1.0 (local-research-t
 # Ver.9.1 スロット聖域分離（Lane 0: 会話KV専用聖域 / Lane 1+: 睡眠・調査・検証の並列裏レーン）
 from contextlib import contextmanager
 
-# Ver.10.3: 16GB VRAM (AMD 9060 + YASAKANI) 最適化 — 既定は1スロット全振り（必要時のみ ENGINE_PARALLEL=2 で2枠聖域分離）
+# 既定は単一スロット全振り（必要時のみ ENGINE_PARALLEL=2 で会話/裏レーン分離）
 _DEFAULT_PARALLEL = "1"
 ENGINE_PARALLEL_SLOTS = max(1, int(os.environ.get("ENGINE_PARALLEL") or os.environ.get("YASAKANI_PARALLEL") or _DEFAULT_PARALLEL))
 ENGINE_MAX_CTX = max(2048, int(os.environ.get("ENGINE_MAX_CTX") or os.environ.get("YASAKANI_MAX_CTX") or "8192"))
-YASAKANI_PARALLEL_SLOTS = ENGINE_PARALLEL_SLOTS
-YASAKANI_MAX_CTX = ENGINE_MAX_CTX
 SANCTUARY_ACTIVE = ENGINE_PARALLEL_SLOTS >= 2
 LLAMA_CHAT_SLOT = LLAMA_ID_SLOT if LLAMA_ID_SLOT is not None else (0 if SANCTUARY_ACTIVE else None)
 LLAMA_BG_SLOT = (1 if (LLAMA_CHAT_SLOT == 0) else 0) if SANCTUARY_ACTIVE else None
@@ -288,10 +303,8 @@ DRIFT_MAX = ring0.DEFAULT_DRIFT_CEILING
 
 DEFAULT_PIVOTS = {
     "drift": DRIFT_HOME,
-    "phase": "Ver.10.6 (半感情AI・心理オノマトペ3軸＋u0配置KV95%＋2極フィードバック)",
+    "phase": "Ver.10.9 (Subtractive Cognitive OS・モデル非依存 Ring 0 制御)",
 }
-
-DEFAULT_LTM_TEXTS = []
 
 DEFAULT_STATE = {
     "pivots": dict(DEFAULT_PIVOTS),
@@ -335,58 +348,12 @@ DEFAULT_STATE = {
 }
 
 # マルチ付箋（CPU・決定論的・重複OK）の判定ルール
-TAG_PATTERNS = {
-    "#num": re.compile(
-        r"\d+(?:\.\d+)?\s*(?:倍|%|ms|秒|分|時間|GB|MB|KB|kW|V|Hz|件|人|割|点|トークン|tokens|M|B|K|x|X|→|->|/)"
-        r"|[<>≦≧=±]|(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*(?:vs|VS)\s*\d+(?:\.\d+)?(?![A-Za-z0-9])"
-    ),
-    "#limit": re.compile(
-        r"ただし|一方|限界|課題|制約|リスク|注意|欠点|弱点|不足|困難|できない|難しい|コスト|負荷|手間|"
-        r"副作用|例外|未確認|未検証|劣化|問題|破綻|悪化|断言でき|検証も必要|アブレーション|"
-        r"limitations?|caveats?|drawbacks?|shortcomings?|weakness(?:es)?|ablation|however|although|"
-        r"future\s+work|threats?\s+to\s+validity|cumbersome|comes\s+at\s+the\s+cost|unhelpful|decrease|over-?fitting|manually\s+write",
-        re.IGNORECASE,
-    ),
-    "#diff": re.compile(
-        r"比較|対して|比べ|トレードオフ|メリット|デメリット|違い|差異|対立|拮抗|従来|ベースライン|"
-        r"一方で|対照|versus|(?<![A-Za-z])vs(?![A-Za-z])|compared|baseline|outperform|trade[\-\s]?off",
-        re.IGNORECASE,
-    ),
-    "#def": re.compile(
-        r"とは|定義|前提|仮定|条件|対象|意味する|指す|構成|仕組み|構造|アーキテクチャ|基準|ルール|仕様|"
-        r"目的|手法|方式|環境|使用モデル|提案手法|実験設定|"
-        r"definition|assume|premise|architecture|method(?:ology)?|proposed|setup|experimental\s+setting|hyperparameter",
-        re.IGNORECASE,
-    ),
-}
 
 # 論文定番セクション見出しによる自動付箋ブースト
-PAPER_LIMIT_HEADING_RE = re.compile(
-    r"(?:limitations?|ablation|discussion|shortcoming|threats?\s+to\s+validity|future\s+work|broader\s+impact|ethical|限界|課題|制約|注意|考察|アブレーション)",
-    re.IGNORECASE,
-)
-PAPER_DEF_HEADING_RE = re.compile(
-    r"(?:abstract|introduction|method(?:ology)?|materials\s+and\s+methods|architecture|overview|setup|experimental\s+(?:setup|settings?)|implementation|use\s+case|概要|提案手法|実験条件|実験設定|構成)",
-    re.IGNORECASE,
-)
 
 # 参考文献（References）開始＆付録（Appendix）復帰の独立見出し判定
-REFERENCES_HEADING_RE = re.compile(
-    r"^(?:#{1,4}\s*)?(?:[0-9]+(?:\.[0-9]+)*[\.．\)）\s]+)?(?:references?|bibliography|works\s+cited|参考文献|引用文献)\s*$",
-    re.IGNORECASE,
-)
-APPENDIX_HEADING_RE = re.compile(
-    r"^(?:#{1,4}\s*)?(?:appendix(?:\s+[a-z0-9]+)?|supplementary(?:\s+material)?|付録|補足資料|[A-Z][\.．\s]+(?:appendix|additional|supplementary|ablation|proof|details))\b",
-    re.IGNORECASE,
-)
 
 # コード・擬似コードブロック検知（Phase 2.1 課題①対策）
-LISTING_START_RE = re.compile(r"^(?:Listing|Algorithm|Code)\s+\d+[\.\s:：]", re.IGNORECASE)
-CAPTION_START_RE = re.compile(r"^(?:Fig(?:ure)?\.?|Table|Listing|Algorithm)\s+\d+[\.\s:：]", re.IGNORECASE)
-PAGE_NOISE_RE = re.compile(
-    r"^(?:(?:-\s*)?\d{1,4}(?:\s*-)?|\d{1,3}\s*/\s*\d{1,3}|PLOS\s+ONE(?:\s*\|.*)?|https?://doi\.org/\S+|July\s+\d{1,2},\s+\d{4})$",
-    re.IGNORECASE,
-)
 
 TECH_SYNONYM_CLUSTERS = tstore.TECH_SYNONYM_CLUSTERS
 
@@ -408,8 +375,6 @@ QUERY_GENERIC_WORDS = tstore.QUERY_GENERIC_WORDS
 ABSTRACT_FOLLOWUP_RE = tstore.ABSTRACT_FOLLOWUP_RE
 COMMON_KATAKANA_STOPWORDS = tstore.COMMON_KATAKANA_STOPWORDS
 COMMON_ASCII_STOPWORDS = tstore.COMMON_ASCII_STOPWORDS
-
-TOC_HEADER_RE = re.compile(r"^(?:目次|もくじ|table\s+of\s+contents|contents)$", re.IGNORECASE)
 
 
 norm_nfkc = tstore.norm_nfkc
@@ -448,165 +413,10 @@ def is_technical_identifier(term):
 # 0. PDFテキスト抽出エンジン自動検出
 # ==============================================================================
 
-def detect_pdf_backend():
-    for name in ("pypdf", "PyPDF2", "fitz", "pdfplumber", "pdfminer"):
-        try:
-            __import__(name)
-            return name
-        except ImportError:
-            continue
-    if shutil.which("pdftotext"):
-        return "pdftotext"
-    return None
-
-
-def extract_text_from_pdf_bytes(pdf_bytes):
-    if not pdf_bytes or len(pdf_bytes) < 8:
-        raise ValueError("PDFデータが空です")
-
-    for mod_name in ("pypdf", "PyPDF2"):
-        try:
-            mod = __import__(mod_name)
-            reader = mod.PdfReader(io.BytesIO(pdf_bytes))
-            pages = []
-            for p in reader.pages:
-                txt = (p.extract_text() or "").strip()
-                if txt:
-                    pages.append(txt)
-            return "\n\n".join(pages), len(reader.pages), mod_name
-        except ImportError:
-            continue
-
-    try:
-        import fitz  # type: ignore
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        pages = []
-        for page in doc:
-            txt = (page.get_text("text") or "").strip()
-            if txt:
-                pages.append(txt)
-        page_count = len(doc)
-        doc.close()
-        return "\n\n".join(pages), page_count, "fitz"
-    except ImportError:
-        pass
-
-    try:
-        import pdfplumber  # type: ignore
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            pages = []
-            for p in pdf.pages:
-                txt = (p.extract_text() or "").strip()
-                if txt:
-                    pages.append(txt)
-            return "\n\n".join(pages), len(pdf.pages), "pdfplumber"
-    except ImportError:
-        pass
-
-    try:
-        from pdfminer.high_level import extract_text as pm_extract  # type: ignore
-        txt = (pm_extract(io.BytesIO(pdf_bytes)) or "").strip()
-        return txt, max(1, txt.count("\x0c") + 1), "pdfminer"
-    except ImportError:
-        pass
-
-    if shutil.which("pdftotext"):
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-            tf.write(pdf_bytes)
-            tmp_pdf = tf.name
-        try:
-            out = subprocess.check_output(
-                ["pdftotext", tmp_pdf, "-"],
-                stderr=subprocess.DEVNULL,
-                timeout=60,
-            ).decode("utf-8", errors="replace").strip()
-            return out, max(1, out.count("\x0c") + 1), "pdftotext"
-        finally:
-            try:
-                os.remove(tmp_pdf)
-            except OSError:
-                pass
-
-    raise RuntimeError(
-        "PDF抽出ライブラリが見つかりません。コマンドプロンプトで `pip install pypdf` を1回実行して再起動するとPDF直接取り込みが有効になります。"
-    )
-
 
 # ==============================================================================
 # 1. 論文前処理（コード行見出し除外・改行修復・References範囲カット・#table検知）＋ BM25
 # ==============================================================================
-
-def _looks_like_code_line(line):
-    """Phase 2.1 課題①対策：コード例・コマンド・擬似コード行を見出し候補から確実に除外する"""
-    s = norm_nfkc(line).strip()
-    if not s:
-        return False
-    # 単独整数＋空白（ピリオド・閉じ括弧なし）で始まる行番号コード
-    if re.match(r"^\d{1,3}\s+(?:[a-z_#\.‘’'\"\[\{\(]|end\s+(?:if|for|while)|for\s+|if\s+|return\s+|pip\s+|import\s+|from\s+)", s):
-        return True
-    # コンマ・ピリオド・省略記号始まりや、アンダースコア入り識別子を含むコード断片
-    if s.startswith((",", "‘", "'", '"', "{", "}", "[", "]", "#")) or re.match(r"^\.\s*\.\s*\.", s):
-        return True
-    if "_" in s and len(s) < 60:
-        return True
-    if any(tok in s for tok in ("+=", "==", "!=", "->")):
-        return True
-    if "=" in s and re.search(r"[a-z_]+\s*=|=\s*[\[\{'\"‘’\d]|=\s*(?:True|False|None)\b", s):
-        return True
-    if re.search(r"(?:^|\s)(?:pip\s+install|import\s+\w+|from\s+\w+(?:\.\w+)*\s+import|pipe\.|estimators\s*\+=)|^(?:def|class)\s+\w+\s*[\(:]", s):
-        return True
-    if re.search(r"[A-Za-z_][A-Za-z0-9_]*\([^)]{0,60}[='\",‘’]", s) or re.search(r"[A-Za-z_][A-Za-z0-9_]*\(\)", s):
-        return True
-    # 空白なしの1語CamelCaseクラス名（例: MinimumPerformanceConstraint, StandardScaler）
-    if " " not in s and re.search(r"[a-z][A-Z]", s) and len(s) >= 8:
-        return True
-    return False
-
-
-def _looks_like_table_line(line):
-    s = norm_nfkc(line).strip()
-    if not s:
-        return False
-    nums = re.findall(r"\d+(?:\.\d+)?%?", s)
-    if "|" in s and len(nums) >= 2:
-        return True
-    if ("\t" in line or re.search(r"  +", s)) and len(nums) >= 2:
-        return True
-    if len(nums) >= 4 and "。" not in s and not s.endswith("."):
-        return True
-    return False
-
-
-def is_table_chunk(text):
-    nt = norm_nfkc(text)
-    nums = re.findall(r"\d+(?:\.\d+)?(?:%|倍|ms|GB|MB|x|X)?", nt)
-    if len(nums) < 6:
-        return False
-    lines = [ln for ln in nt.splitlines() if ln.strip()]
-    table_lines = sum(1 for ln in lines if _looks_like_table_line(ln))
-    if table_lines >= 2:
-        return True
-    sent_endings = len(re.findall(r"[。！？]|\.\s", nt))
-    if sent_endings <= 1 and len(lines) >= 2:
-        return True
-    return False
-
-
-def detect_tags(text, heading="", own_h=False):
-    nt = norm_nfkc(text)
-    tags = []
-    for tag, pat in TAG_PATTERNS.items():
-        if pat.search(nt):
-            tags.append(tag)
-    if own_h and heading:
-        nh = norm_nfkc(heading)
-        if PAPER_LIMIT_HEADING_RE.search(nh) and "#limit" not in tags:
-            tags.append("#limit")
-        if PAPER_DEF_HEADING_RE.search(nh) and "#def" not in tags:
-            tags.append("#def")
-    if is_table_chunk(nt) and "#table" not in tags:
-        tags.append("#table")
-    return tags
 
 
 _CPU_CACHE_LOCK = threading.Lock()
@@ -620,353 +430,6 @@ extract_substantive_words = tstore.extract_substantive_words
 has_substantive_overlap = tstore.has_substantive_overlap
 find_covered_query_terms = tstore.find_covered_query_terms
 expand_tech_synonyms = tstore.expand_tech_synonyms
-
-
-def _is_heading_line(line, prev_blank=False, prev_ended_sentence=False, next_non_empty=False):
-    """
-    Phase 2.1 課題①対策：
-    - コード行・Listing/Fig/Tableキャプション・単独整数行番号を確実に除外
-    - 論文の標準セクション（Use case N—, Materials and methods, Discussion, Hyperpipe setup 等）は
-      PDF抽出で空行がなくても直前文末の後に来ていれば確実に拾う
-    """
-    s = norm_nfkc(line).strip()
-    if not s or len(s) > 72:
-        return False
-    if REFERENCES_HEADING_RE.match(s) or APPENDIX_HEADING_RE.match(s):
-        return True
-    if _looks_like_code_line(line) or _looks_like_table_line(line) or CAPTION_START_RE.match(s):
-        return False
-    if s.endswith(("。", "、", ".", ",", ":", "!", "?", "」", "』", "）", ")", ";")) or "。" in s:
-        return False
-    if re.match(r"^[\-\*・•]\s*", s) or (":" in s and len(s.split(":", 1)[1].strip()) > 0 and not re.match(r"^(?:Existing solutions|Current shortcoming|Major contributions)\b", s, re.IGNORECASE)):
-        return False
-    if TOC_HEADER_RE.match(s):
-        return True
-    if re.match(r"^#{1,4}\s+\S+", s):
-        return True
-    if re.match(r"^[【\[■◆●▼★▷▶]", s):
-        return True
-    # 章番号見出しは「ピリオドまたは閉じ括弧」または「第N章」を必須にし、コードの単独行番号（"17 pipe..."）を除外
-    if re.match(r"^(?:第[0-9一二三四五六七八九十]+[章節項]|[0-9]+(?:\.[0-9]+)*[\.．\)）]\s*)\S+", s):
-        return True
-    # 英語論文の定番セクション＆Use case見出し（空行なしPDFでも拾う）
-    if re.match(
-        r"^(?:Abstract|Introduction|Related\s+Work|Background|Materials\s+and\s+methods|Method(?:ology)?|"
-        r"Software\s+architecture\b|Architecture|Overview|Experiments?|Experimental\s+Setup|Results?|"
-        r"Ablation(?:\s+Study)?|Discussion|Limitations?|Conclusion|Future\s+Work|Author\s+Contributions|"
-        r"Example\s+usage|Heart\s+failure\s+data|Hyperpipe\s+setup|Hyperparameter\s+optimization\s+strategies|"
-        r"Parallel\s+data\s+streaming|Increasing\s+workflow\s+efficiency|Use\s+case\s+\d+\s*[—\-–:]|"
-        r"Existing\s+solutions:|Current\s+shortcoming:|Major\s+contributions\s+of\b)",
-        s,
-        re.IGNORECASE,
-    ):
-        return True
-    # 短めの無印見出し（ブログ記事やPDFサブ見出し：直前が空行または文末で終わっており、本文が続く場合）
-    if (prev_blank or prev_ended_sentence) and next_non_empty and 3 <= len(s) <= 36:
-        if not re.search(r"(?:ます|です|した|ない|ある|いる|なる|れる|られる|たい|よう|だ|ね|よ|か|けど|ので|から|って)$", s):
-            # 英語文の断片（小文字始まりや前置詞・冠詞終わり）は見出しにしない
-            if re.match(r"^[a-z]", s):
-                return False
-            if re.search(r"\b(?:the|a|an|of|to|in|for|with|and|or|by|on|at|as|is|are|be|from|that|this)$", s, re.IGNORECASE):
-                return False
-            # PDF文字化けスペース分裂（例: "RESEA RCH ARTICL E"）を除外
-            if re.match(r"^[A-Z\s]+$", s) and len(s) >= 6:
-                return False
-            return True
-    return False
-
-
-def _clean_heading(line):
-    return re.sub(r"^#{1,4}\s*", "", line.strip()).strip()
-
-
-def _normalize_heading_key(text):
-    s = norm_nfkc(text).strip()
-    s = re.sub(r"^(?:[\-\*・•■◆●▼★▷▶#]+|[0-9]+(?:\.[0-9]+)*[\.．\)）]?)\s*", "", s)
-    s = re.sub(r"\s+", "", s).lower()
-    return s
-
-
-def _repair_pdf_paragraph_lines(para_lines):
-    if len(para_lines) <= 1:
-        return "\n".join(para_lines).strip()
-
-    out = [para_lines[0]]
-    for ln in para_lines[1:]:
-        prev = out[-1]
-        n_prev = norm_nfkc(prev).strip()
-        n_cur = norm_nfkc(ln).strip()
-
-        preserve_break = (
-            _looks_like_table_line(prev)
-            or _looks_like_table_line(ln)
-            or _looks_like_code_line(prev)
-            or _looks_like_code_line(ln)
-            or bool(re.match(r"^[\-\*・•0-9]+[\.．\)）\s]", n_cur))
-            or (":" in n_prev and len(n_prev.split(":", 1)[1].strip()) > 0 and len(n_prev) <= 45)
-            or (":" in n_cur and len(n_cur.split(":", 1)[1].strip()) > 0 and len(n_cur) <= 45)
-            or n_prev.endswith(("。", "！", "？", "!", "?", ":"))
-        )
-        if preserve_break:
-            out.append(ln)
-        elif re.search(r"[A-Za-z]-$", prev) and re.match(r"^[A-Za-z]", ln):
-            out[-1] = prev[:-1] + ln
-        elif re.search(r"[A-Za-z0-9\.,;:\)]$", prev) and re.match(r"^[A-Za-z0-9\(]", ln):
-            out[-1] = prev + " " + ln
-        else:
-            out[-1] = prev + ln
-    return "\n".join(out).strip()
-
-
-def _is_toc_block(heading, own_h, para, all_heading_keys):
-    h_norm = norm_nfkc(heading).strip().rstrip(":：")
-    if own_h and TOC_HEADER_RE.match(h_norm):
-        return True
-
-    lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
-    if not lines:
-        return False
-
-    first_norm = norm_nfkc(lines[0]).strip().rstrip(":：")
-    if TOC_HEADER_RE.match(first_norm):
-        return True
-
-    if len(lines) < 2 or not all_heading_keys:
-        return False
-
-    matched_lines = 0
-    for ln in lines:
-        n_ln = norm_nfkc(ln).strip()
-        if "。" in n_ln or len(n_ln) > 55:
-            continue
-        if ":" in n_ln and len(n_ln.split(":", 1)[1].strip()) > 0:
-            continue
-        lk = _normalize_heading_key(n_ln)
-        if len(lk) < 2:
-            continue
-        if lk in all_heading_keys:
-            matched_lines += 1
-            continue
-        for hk in all_heading_keys:
-            if len(hk) >= 3 and (lk in hk or hk in lk):
-                shorter, longer = (lk, hk) if len(lk) <= len(hk) else (hk, lk)
-                if len(shorter) / max(1, len(longer)) >= 0.65:
-                    matched_lines += 1
-                    break
-
-    return matched_lines >= 2 and (matched_lines / len(lines)) >= 0.40
-
-
-def _split_long_paragraph(para, max_len=520):
-    if len(para) <= max_len:
-        return [para]
-    parts = []
-    buf = ""
-    for sent in re.split(r"(?<=[。！？\n])|(?<=\.\s)", para):
-        if not sent:
-            continue
-        if len(buf) + len(sent) > max_len and buf:
-            parts.append(buf.strip())
-            buf = sent
-        else:
-            buf += sent
-    if buf.strip():
-        parts.append(buf.strip())
-    return parts or [para]
-
-
-def chunk_document_with_headings(title, raw_text, doc_id=None, skip_references=True):
-    """
-    Phase 2.1：
-    - ページヘッダ／フッタ・繰り返しランニングヘッダを除去
-    - コード行＆Listing/Algorithmブロックでの見出し乗っ取りを完全に防止
-    - 独立見出し行の References〜Appendix 範囲のみスキップ（Appendix 以降は保持）
-    - 見出し自己照合による目次除外 ＋ 520文字チャンク ＋ #table 検知
-    """
-    doc_id = doc_id or f"doc_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
-    doc_title = (title or "無題の資料").strip()
-    cleaned_raw = raw_text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0c", "\n\n")
-    lines = cleaned_raw.split("\n")
-
-    # 3回以上同じ内容で出現する短いランニングヘッダ行を自動検出して除去（PLOS ONE の各頁ヘッダ対策）
-    line_freq = Counter(norm_nfkc(ln).strip() for ln in lines if 6 <= len(ln.strip()) <= 95)
-    running_headers = {
-        txt for txt, cnt in line_freq.items()
-        if cnt >= 3 and not _looks_like_code_line(txt) and not re.search(r"[。！？]$", txt)
-    }
-
-    current_heading = doc_title
-    has_own_heading = False
-    para_buf = []
-    raw_blocks = []
-    in_references = False
-    in_code_listing = False
-    ref_skipped_lines = 0
-    appendix_rescued = False
-    code_headings_blocked = 0
-
-    def flush_para():
-        if para_buf:
-            joined = _repair_pdf_paragraph_lines(para_buf)
-            if len(joined) >= 10:
-                raw_blocks.append((current_heading, has_own_heading, joined))
-            para_buf.clear()
-
-    total_lines = len(lines)
-    prev_non_empty = ""
-    for i, ln in enumerate(lines):
-        stripped = ln.strip()
-        n_stripped = norm_nfkc(stripped)
-
-        if not stripped:
-            flush_para()
-            continue
-
-        if PAGE_NOISE_RE.match(n_stripped) or n_stripped in running_headers:
-            continue
-
-        prev_blank = (i == 0) or (not lines[i - 1].strip())
-        prev_ended_sentence = bool(
-            not prev_non_empty
-            or re.search(r"[。！？\.!\?\]\)]$", norm_nfkc(prev_non_empty).strip())
-            or _looks_like_code_line(prev_non_empty)
-        )
-        next_non_empty = False
-        for j in range(i + 1, min(total_lines, i + 3)):
-            if lines[j].strip():
-                next_non_empty = True
-                break
-
-        # References 開始 / Appendix 復帰
-        if skip_references and REFERENCES_HEADING_RE.match(n_stripped):
-            flush_para()
-            in_references = True
-            in_code_listing = False
-            ref_skipped_lines += 1
-            prev_non_empty = stripped
-            continue
-
-        if in_references:
-            if APPENDIX_HEADING_RE.match(n_stripped):
-                in_references = False
-                appendix_rescued = True
-                current_heading = _clean_heading(stripped)
-                has_own_heading = True
-                prev_non_empty = stripped
-                continue
-            ref_skipped_lines += 1
-            prev_non_empty = stripped
-            continue
-
-        # Listing / Algorithm コードブロック開始検知
-        if LISTING_START_RE.match(n_stripped):
-            flush_para()
-            in_code_listing = True
-            para_buf.append(stripped)
-            prev_non_empty = stripped
-            continue
-
-        # コードブロック内にいる場合：明確なセクション見出しが来たら最優先で抜ける
-        if in_code_listing:
-            if _is_heading_line(stripped, prev_blank=True, prev_ended_sentence=True, next_non_empty=next_non_empty):
-                flush_para()
-                in_code_listing = False
-            elif _looks_like_code_line(stripped) or re.match(r"^\d{1,3}\b", n_stripped):
-                code_headings_blocked += 1
-                para_buf.append(stripped)
-                prev_non_empty = stripped
-                continue
-            elif (
-                re.match(r"^(?:Setup|Results|Discussion|Conclusion)\.", n_stripped)
-                or (len(n_stripped) >= 48 and " " in n_stripped and not _looks_like_code_line(stripped))
-            ):
-                flush_para()
-                in_code_listing = False
-            else:
-                para_buf.append(stripped)
-                prev_non_empty = stripped
-                continue
-
-        # 通常のコード行が見出しを名乗るのを防止
-        if _looks_like_code_line(stripped):
-            code_headings_blocked += 1
-            para_buf.append(stripped)
-            prev_non_empty = stripped
-            continue
-
-        if _is_heading_line(
-            stripped,
-            prev_blank=prev_blank,
-            prev_ended_sentence=prev_ended_sentence,
-            next_non_empty=next_non_empty,
-        ):
-            flush_para()
-            current_heading = _clean_heading(stripped)
-            has_own_heading = True
-            prev_non_empty = stripped
-            continue
-
-        # 英語論文の "Setup." / "Results." で始まる段落は自然に区切りを入れる
-        if re.match(r"^(?:Setup|Results)\.\s+", n_stripped):
-            flush_para()
-
-        para_buf.append(stripped)
-        prev_non_empty = stripped
-    flush_para()
-
-    all_heading_keys = set()
-    for heading, own_h, _ in raw_blocks:
-        if own_h and not TOC_HEADER_RE.match(norm_nfkc(heading).strip().rstrip(":：")):
-            hk = _normalize_heading_key(heading)
-            if len(hk) >= 2:
-                all_heading_keys.add(hk)
-
-    PAPER_BOILERPLATE_RE = re.compile(
-        r"(?:Creative\s+Commons\s+Attribution\s+License|Competing\s+interests:|"
-        r"Data\s+Availability\s+Statement:|Peer\s+Review\s+History:|"
-        r"The\s+funders\s+had\s+no\s+role\s+in\s+study\s+design)",
-        re.IGNORECASE,
-    )
-
-    chunks = []
-    toc_excluded = 0
-    table_flagged = 0
-    idx = 0
-    for heading, own_h, para in raw_blocks:
-        if _is_toc_block(heading, own_h, para, all_heading_keys):
-            toc_excluded += 1
-            continue
-        if re.match(r"^(?:RESEA\s*RCH|RESEARCH\s+ARTICLE|OPEN\s+ACCESS|Author\s+Contributions)$", norm_nfkc(heading).strip(), re.IGNORECASE):
-            continue
-        for piece in _split_long_paragraph(para, max_len=520):
-            if PAPER_BOILERPLATE_RE.search(norm_nfkc(piece)):
-                continue
-            idx += 1
-            tags = detect_tags(piece, heading=heading, own_h=own_h)
-            if "#table" in tags:
-                table_flagged += 1
-            local_text = f"{heading} {piece}" if own_h else piece
-            chunks.append({
-                "id": f"{doc_id}_c{idx}",
-                "doc_id": doc_id,
-                "doc_title": doc_title,
-                "heading": heading,
-                "has_own_heading": own_h,
-                "index": idx,
-                "text": piece,
-                "tags": tags,
-                "entities": extract_entities(local_text),
-                "body_entities": extract_entities(piece),
-            })
-
-    stats = {
-        "toc_excluded": toc_excluded,
-        "ref_skipped_lines": ref_skipped_lines,
-        "appendix_rescued": appendix_rescued,
-        "table_flagged": table_flagged,
-        "code_headings_blocked": code_headings_blocked,
-    }
-    return doc_id, chunks, stats
 
 
 def load_doc_store():
@@ -1323,7 +786,7 @@ def run_pre_saccade(st, user_text):
             l2_candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
             _, _, left2_score, left2_chunk, left2_new_terms = l2_candidates[0]
 
-    # Phase 2.2 対比質問での左2枠補完（ぐろっく君検品の厳格条件を反映）：
+    # Phase 2.2 対比質問での左2枠補完（厳格条件）：
     # 1) 通常の左2枠が未発動であること
     # 2) 未カバーの直接実質語のうち「質問文の前半62%（主題側）に出現した英字固有名（len>=4）」に限定
     # 3) 通常ランキングでは1位スコアの50%未満しか取れていなかった（稀少語偏りで埋もれた）場合のみ発動
@@ -1798,7 +1261,7 @@ def _get_doc_title_subject_words():
 def find_related_question(st, user_text):
     """
     Phase 2.3 修正案B：
-    - 資料タイトルに含まれる共通主題語（例: PHOTONAI）1語一致での誤消化を防ぐ
+    - 資料タイトルに含まれる共通主題語（資料タイトル共通語）1語一致での誤消化を防ぐ
     - 「主題語以外の実質語が2語以上一致」OR「疑問固有の英字技術語（主題語以外）が1語以上一致」
       OR「明示的な疑問言及＋主題語以外の実質語1語以上一致」のみ関連疑問として提示する
     """
@@ -2139,7 +1602,7 @@ def _load_ltm_with_conflicts_cached(legacy_items=None):
                 _LTM_STORE_CACHE["conflicts_json"] = c_json
         return entries, conflicts
 
-    seed = legacy_items if legacy_items else DEFAULT_LTM_TEXTS
+    seed = legacy_items if legacy_items else []
     entries = _normalize_ltm_entries(seed)
     save_long_term_memory(entries)
     _, conflicts = ring0.reconcile_superseded_memories(entries, return_conflicts=True)
@@ -2229,65 +1692,6 @@ def build_session_l1_sections(st, max_seated=6, max_staging=4):
     return tstore.select_l1_unified_sections(
         st, load_long_term_memory(), max_seated=max_seated, max_staging=max_staging
     )
-
-
-def approve_pending_memory(pend_id=None, index=None, pend_ids=None, approve_all=False):
-    pendings = list(STATE.get("pending_memories", []))
-    targets = []
-    target_indices = set()
-
-    if approve_all:
-        for i, item in enumerate(pendings):
-            targets.append(item)
-            target_indices.add(i)
-    elif pend_ids is not None:
-        id_set = {str(x) for x in (pend_ids or []) if str(x)}
-        for i, item in enumerate(pendings):
-            if str(item.get("id", "")) in id_set:
-                targets.append(item)
-                target_indices.add(i)
-    elif pend_id is not None:
-        for i, item in enumerate(pendings):
-            if item.get("id") == pend_id:
-                targets.append(item)
-                target_indices.add(i)
-                break
-    elif index is not None:
-        idx = int(index)
-        if 0 <= idx < len(pendings):
-            targets.append(pendings[idx])
-            target_indices.add(idx)
-
-    if not targets:
-        raise ValueError("昇格対象の仮記憶が見つかりません")
-
-    total_added = 0
-    entries = load_long_term_memory()
-    for target in targets:
-        ring0.transition_status(target, "promoted", manual_approved=True, reason="human_manual_approve")
-        entries, added = append_long_term_memories(
-            [target["text"]],
-            source_session=target.get("source_session"),
-            meta_overrides=target,
-        )
-        total_added += len(added)
-
-    STATE["pending_memories"] = [p for i, p in enumerate(pendings) if i not in target_indices]
-    STATE["last_grey_count"] = _count_unplaced_pending(STATE)
-    STATE["staging_sync_event"] = f"未開封の仮置き{len(targets)}件を正式記憶へ確定した"
-    if STATE.get("history"):
-        kv_note = "（※KV維持のため、このセッション内ではまだ反映されず次回の睡眠後に有効になります）"
-    else:
-        STATE["session_prefix_l0_l1"] = []
-        kv_note = ""
-    save_state(STATE)
-    n_t = len(targets)
-    return {
-        "message": f"仮記憶 {n_t} 件を正式な長期記録へ確定しました（累計{len(entries)}件）{kv_note}",
-        "approved_count": n_t,
-        "added_count": total_added,
-        "state": get_ui_state_payload(STATE),
-    }
 
 
 # STEP25_DREAM_QUARANTINE_AUDIT_V1
@@ -2472,168 +1876,6 @@ def _quarantine_temp_docs_to_pending(state, existing_all, today_str, now_iso, ma
     if added:
         _cap_pending_memories(state, max_items=12)
     return added
-
-
-def edit_pending_memory(pend_id=None, index=None, text=None, claim=None, condition=None, scope=None, domain=None):
-    pendings = list(STATE.get("pending_memories", []))
-    target = None
-    if pend_id is not None:
-        for item in pendings:
-            if item.get("id") == pend_id:
-                target = item
-                break
-    elif index is not None:
-        idx = int(index)
-        if 0 <= idx < len(pendings):
-            target = pendings[idx]
-    if target is None:
-        raise ValueError("編集対象の仮記憶が見つかりません")
-
-    if claim is not None or condition is not None:
-        new_cl = str(claim if claim is not None else target.get("claim", target.get("text", ""))).strip()
-        new_cd = str(condition if condition is not None else target.get("condition", "")).strip()
-        if len(new_cl) < 4:
-            raise ValueError("結論(claim)が短すぎます（4文字以上）")
-        target["claim"] = new_cl
-        target["condition"] = new_cd
-        new_txt = f"{new_cl}（条件: {new_cd}）" if new_cd else new_cl
-    else:
-        new_txt = str(text if text is not None else target.get("text", "")).strip()
-        if len(new_txt) < 4:
-            raise ValueError("仮記憶テキストが短すぎます（4文字以上）")
-        target["claim"] = new_txt
-        target["condition"] = str(target.get("condition", "")).strip()
-    target["text"] = new_txt
-    target["topic_key"] = ring0.normalize_topic_key(new_txt)
-    target["is_speculation"] = new_txt.startswith("[推測]")
-
-    req_dom = domain if domain in ("record", "memory", "knowledge") else target.get("domain", "")
-    req_sc = scope if scope in ("base", "user") else target.get("scope", "")
-    dom, src, ver, sc = _infer_ltm_meta(
-        new_txt,
-        domain=req_dom,
-        source=target.get("source", ""),
-        verified=target.get("verified", ""),
-        scope=req_sc,
-    )
-    target["domain"] = dom
-    target["source"] = src
-    target["verified"] = ver
-    target["scope"] = sc
-    target.update(_inspect_pending_conditions(target))
-    target["edited_at"] = datetime.now().isoformat(timespec="seconds")
-
-    STATE["pending_memories"] = pendings
-    STATE["staging_sync_event"] = "未開封の仮置きの条件を更新した"
-    save_state(STATE)
-    return {
-        "ok": True,
-        "message": f"仮記憶を更新しました（{target['cond_note']}）",
-        "item": target,
-        "state": get_ui_state_payload(STATE),
-    }
-
-
-def reject_pending_memory(pend_id=None, index=None, clear_all=False, pend_ids=None):
-    pendings = list(STATE.get("pending_memories", []))
-    removed_indexed = []
-    remaining = []
-
-    if clear_all:
-        removed_indexed = [(i, p) for i, p in enumerate(pendings)]
-        remaining = []
-    elif pend_ids is not None:
-        id_set = {str(x) for x in (pend_ids or []) if str(x)}
-        for i, p in enumerate(pendings):
-            if str(p.get("id", "")) in id_set:
-                removed_indexed.append((i, p))
-            else:
-                remaining.append(p)
-    elif pend_id is not None:
-        for i, p in enumerate(pendings):
-            if p.get("id") == pend_id:
-                removed_indexed.append((i, p))
-            else:
-                remaining.append(p)
-    elif index is not None:
-        idx = int(index)
-        if 0 <= idx < len(pendings):
-            for i, p in enumerate(pendings):
-                if i == idx:
-                    removed_indexed.append((i, p))
-                else:
-                    remaining.append(p)
-
-    removed_items = [p for _, p in removed_indexed]
-    if not removed_items and not clear_all:
-        raise ValueError("破棄対象の仮記憶が見つかりません")
-
-    if removed_items:
-        STATE["last_rejected_pending"] = {
-            "at": datetime.now().isoformat(timespec="seconds"),
-            "items": json.loads(json.dumps(removed_items, ensure_ascii=False)),
-            "indices": [i for i, _ in removed_indexed],
-        }
-
-    STATE["pending_memories"] = remaining
-    STATE["last_grey_count"] = _count_unplaced_pending(STATE)
-    STATE["staging_sync_event"] = (
-        f"未開封の仮置き{len(removed_items)}件をすべて流した"
-        if clear_all
-        else f"未開封の仮置き{len(removed_items)}件を流した"
-    )
-    save_state(STATE)
-    cnt = len(removed_items)
-    msg = (
-        f"未開封の仮置き {cnt} 件をすべて流しました（長期記録は未変更・元に戻せます）"
-        if clear_all
-        else f"未開封の仮置き {cnt} 件を流しました（長期記録は未変更・元に戻せます）"
-    )
-    return {
-        "message": msg,
-        "rejected_count": cnt,
-        "can_undo": bool(removed_items),
-        "state": get_ui_state_payload(STATE),
-    }
-
-
-def undo_last_rejected_pending():
-    """Ver.9.4 直前に流した未開封の仮置きを元の順番ごとワンクリック復元する"""
-    snap = STATE.get("last_rejected_pending")
-    items = (snap.get("items") if isinstance(snap, dict) else None) or []
-    indices = (snap.get("indices") if isinstance(snap, dict) else None) or []
-    if not items:
-        raise ValueError("元に戻せる未開封の仮置きがありません")
-
-    cur = list(STATE.get("pending_memories", []))
-    existing_ids = {p.get("id") for p in cur if isinstance(p, dict) and p.get("id")}
-    existing_texts = {p.get("text") for p in cur if isinstance(p, dict)}
-    restored = 0
-    for pos_i, item in enumerate(items):
-        if not isinstance(item, dict):
-            continue
-        if (item.get("id") and item.get("id") in existing_ids) or (item.get("text") in existing_texts):
-            continue
-        ring0.ensure_common_fields(item, default_status="quarantined")
-        orig_idx = int(indices[pos_i]) if pos_i < len(indices) else len(cur)
-        ins_at = max(0, min(len(cur), orig_idx))
-        cur.insert(ins_at, item)
-        if item.get("id"):
-            existing_ids.add(item["id"])
-        existing_texts.add(item.get("text"))
-        restored += 1
-
-    STATE["pending_memories"] = cur
-    _cap_pending_memories(STATE, max_items=12)
-    STATE["last_rejected_pending"] = None
-    STATE["last_grey_count"] = _count_unplaced_pending(STATE)
-    STATE["staging_sync_event"] = f"流した未開封の仮置き{restored}件を机の端へ戻した"
-    save_state(STATE)
-    return {
-        "message": f"流した未開封の仮置き {restored} 件を机の端へ戻しました",
-        "restored_count": restored,
-        "state": get_ui_state_payload(STATE),
-    }
 
 
 def ensure_state_schema(st):
@@ -3175,7 +2417,6 @@ def post_chat_stream(url, payload, mode="normal", use_breaker=True, timeout=300)
             raise
 
     acc_content = []
-    acc_reason = []
     usage = {}
     timings = {}
     breaker_reason = ""
@@ -3208,11 +2449,8 @@ def post_chat_stream(url, payload, mode="normal", use_breaker=True, timeout=300)
             if choices and isinstance(choices[0], dict):
                 delta = choices[0].get("delta") or choices[0].get("message") or {}
                 c_piece = delta.get("content")
-                r_piece = delta.get("reasoning_content")
                 if c_piece:
                     acc_content.append(str(c_piece))
-                elif r_piece:
-                    acc_reason.append(str(r_piece))
 
             if use_breaker and acc_content:
                 cur_txt = "".join(acc_content)
@@ -3229,7 +2467,6 @@ def post_chat_stream(url, payload, mode="normal", use_breaker=True, timeout=300)
 
 def _trim_loop_tail(txt, mode="normal"):
     cut_markers = [
-        "[内受容の揺らぎ:",
         "[内部指針:",
         "[内側の手触り",
         "[一時焦点:",
@@ -3237,14 +2474,12 @@ def _trim_loop_tail(txt, mode="normal"):
         "<stance>",
         "<mood>",
         "[自分:",
-        "[今の質感:",
         "[仮置き同期:",
         "[机のしおり:",
         "[既読参照:",
         "以下の応答姿勢はあなた自身の静かな方針であり",
         "[PHOTON上位チャンク",
         "[PHOTON海馬チャンク",
-        "[部位共鳴:",
         "[違和感:",
         "[先回りサッカード",
         "[ふと浮かんだ資料の記憶",
@@ -3256,9 +2491,6 @@ def _trim_loop_tail(txt, mode="normal"):
         "[記憶の確定同期:",
         "[共有前提",
         "[関連する持ち帰り疑問",
-        "おはよう！気分はどうかな？",
-        "おはよう！その気分はどうかな？",
-        "そうか、その感覚は？",
         "<|im_end|>",
         "<|im_start|>",
     ]
@@ -3291,10 +2523,9 @@ def _trim_loop_tail(txt, mode="normal"):
 # CAST_PER_STEER_METER_V1
 _CAST_LABEL_MAP = {"cast_01_warm_partner": "優しさ", "cast_02_pure_ja": "純日本語", "cast_03_leap_play": "飛躍"}
 def _fetch_yasakani_health(qs=""):
-    import urllib.request as _ureq, json as _json
     try:
-        with _ureq.urlopen(f"{LLAMA_URL}/health{qs}", timeout=2.0) as _r:
-            return _json.loads(_r.read().decode("utf-8"))
+        with urllib.request.urlopen(f"{LLAMA_URL}/health{qs}", timeout=2.0) as _r:
+            return json.loads(_r.read().decode("utf-8"))
     except Exception:
         return None
 
@@ -3765,8 +2996,7 @@ def call_llm(msgs, samp, use_slot=True, mode="normal", solo=False, gear_num=None
 
 
 # VER91_ONEPASS_HIGH_SPEED_GEAR
-import pathlib as _gear_pathlib
-_GEAR_LOG_PATH = _gear_pathlib.Path(MEMORY_DIR) / "gear_log.jsonl"
+_GEAR_LOG_PATH = pathlib.Path(MEMORY_DIR) / "gear_log.jsonl"
 _GEAR1_GREET_RE = re.compile(
     r"^(?:おはよ|こんにち[はわ]|こんばん[はわ]|やあ|ねえ|ただいま|お疲れ|おつかれ|ありがとう|了解|わかった|分かった|おやすみ|よし|眠い|疲れた|しんどい|よしよし|甘え|ゆっくり|のんびり|まったり|おしゃべり)"
 )
@@ -3839,163 +3069,6 @@ def _read_gear_log_tail(limit: int = 80):
     return rows, len(raw_lines), fsize
 
 
-DEV_HTML_PAGE = r"""<!doctype html>
-<html lang="ja">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>半感情AI 開発者テレメトリ＆記録室 (/dev)</title>
-<style>
-  :root { --bg:#0d1017; --card:#161b26; --line:#283144; --text:#e6edf7; --sub:#93a3bc; --acc:#3b82f6; --ok:#34d399; }
-  * { box-sizing:border-box; }
-  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:14px 18px; }
-  header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; padding-bottom:10px; border-bottom:1px solid var(--line); margin-bottom:12px; }
-  h1 { margin:0; font-size:15px; display:flex; align-items:center; gap:8px; }
-  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:#1e293b; color:#93c5fd; border:1px solid #334155; }
-  .badge.ok { color:#6ee7b7; border-color:#065f46; background:#064e3b; }
-  .top-grid { display:grid; grid-template-columns:1.35fr 1fr; gap:12px; margin-bottom:12px; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
-  .card h2 { margin:0 0 8px; font-size:12.5px; color:var(--sub); display:flex; justify-content:space-between; align-items:center; }
-  .row { display:flex; gap:9px; align-items:center; flex-wrap:wrap; margin-bottom:7px; }
-  input[type="text"] { background:#0b0e14; color:var(--text); border:1px solid var(--line); border-radius:7px; padding:6px 9px; font-size:12.5px; font-family:inherit; }
-  button, a.btn { border:none; border-radius:7px; padding:6px 11px; font-size:12px; font-weight:600; cursor:pointer; color:#fff; background:var(--acc); text-decoration:none; display:inline-flex; align-items:center; gap:4px; }
-  button.ok, a.btn.ok { background:#059669; }
-  button.sub, a.btn.sub { background:#293448; color:#dbeafe; }
-  button.warn { background:#7f1d1d; color:#fecaca; }
-  .kpi-grid { display:grid; grid-template-columns:repeat(6, 1fr); gap:8px; }
-  .kpi { background:#0f141e; border:1px solid #222b3d; border-radius:8px; padding:8px 10px; }
-  .kpi-lbl { font-size:11px; color:var(--sub); }
-  .kpi-val { font-size:15px; font-weight:700; margin-top:2px; font-family:ui-monospace,Consolas,monospace; }
-  .ss-mini { display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; margin-top:8px; }
-  .ss-chip { background:#0f141e; border:1px solid #222b3d; border-radius:7px; padding:5px 7px; font-size:11px; color:#cbd5e1; }
-  .tbl-wrap { overflow-x:auto; max-height:58vh; overflow-y:auto; border:1px solid var(--line); border-radius:9px; background:var(--card); }
-  table { width:100%; border-collapse:collapse; font-size:11.8px; }
-  th { position:sticky; top:0; background:#1e2636; color:#cbd5e1; text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
-  td { padding:6px 8px; border-bottom:1px solid #1f2737; vertical-align:top; }
-  tr:hover td { background:#1c2434; }
-  .mono { font-family:ui-monospace,Consolas,monospace; white-space:nowrap; }
-  .excerpt { max-width:270px; color:#cbd5e1; word-break:break-all; }
-  @media (max-width:980px){ .top-grid{grid-template-columns:1fr;} .kpi-grid{grid-template-columns:repeat(2,1fr);} .ss-mini{grid-template-columns:repeat(2,1fr);} }
-</style>
-</head>
-<body>
-  <header>
-    <h1>半感情AI 開発者テレメトリ＆記録室 (/dev) <span class="badge" id="engBadge">-</span> <span class="badge ok" id="syncBadge">自動同期ON</span></h1>
-    <div class="row" style="margin:0;">
-      <label style="font-size:12px;color:#93a3bc;cursor:pointer;"><input type="checkbox" id="autoPollChk" checked> 2秒自動更新</label>
-      <a class="btn sub" href="/" target="_blank">ユーザー画面 (/)</a>
-      <a class="btn ok" href="/api/dev/export?format=jsonl">JSONL保存 (gear_log)</a>
-      <a class="btn sub" href="/api/dev/export?format=bundle">状態+ログ一括JSON</a>
-      <button type="button" class="warn" onclick="clearGearLog()">記録クリア</button>
-    </div>
-  </header>
-  <div class="top-grid">
-    <div class="card">
-      <h2><span>実験ラベル＆検証トグル（記録取り用・世界線撤去済）</span><span id="tagStatus" style="font-size:11px;color:#6ee7b7;"></span></h2>
-      <div class="row">
-        <span style="font-size:12px;color:#93a3bc;">実験ラベル:</span>
-        <input id="expTagIn" type="text" placeholder="例: exp02_reverse_phase_mood" style="flex:1;min-width:160px;">
-        <button type="button" onclick="saveExpTag()">ラベル適用</button>
-      </div>
-      <div class="row" style="margin-bottom:0;">
-        <label style="font-size:12px;color:#cbd5e1;cursor:pointer;"><input id="devEarChk" type="checkbox" onchange="setMitsumeEar(this.checked)"> 耳の小脳 (Mitsume)</label>
-        <label style="font-size:12px;color:#cbd5e1;cursor:pointer;"><input id="devAppendChk" type="checkbox" onchange="setAppendOnly(this.checked)"> 昼間無改ざん追記</label>
-        <label style="font-size:12px;color:#cbd5e1;cursor:pointer;"><input id="devStickyChk" type="checkbox" onchange="setEphemeralSticky(this.checked)"> 消える付箋レーン (Qwen4/#99向け)</label>
-      </div>
-      <div class="ss-mini" id="devAxisRow"></div>
-    </div>
-    <div class="card">
-      <h2><span>現在の内部サマリ（物理3軸ガバナー＆状態）</span><span id="logCountBadge" class="badge">0 turns</span></h2>
-      <div class="kpi-grid">
-        <div class="kpi"><div class="kpi-lbl">直近KV率</div><div class="kpi-val" id="k_kv">-</div></div>
-        <div class="kpi"><div class="kpi-lbl">平均 tok/s</div><div class="kpi-val" id="k_tps">-</div></div>
-        <div class="kpi"><div class="kpi-lbl">B1位相</div><div class="kpi-val" id="k_b1">-</div></div>
-        <div class="kpi"><div class="kpi-lbl">疲労 / 飛出</div><div class="kpi-val" id="k_fat">-</div></div>
-        <div class="kpi"><div class="kpi-lbl">構え</div><div class="kpi-val" id="k_rel">-</div></div>
-        <div class="kpi"><div class="kpi-lbl">平均応答秒</div><div class="kpi-val" id="k_sec">-</div></div>
-      </div>
-    </div>
-  </div>
-  <div class="tbl-wrap">
-    <table>
-      <thead>
-        <tr><th>#</th><th>時刻</th><th>実験タグ</th><th>Gear / 速度</th><th>KV / 記憶</th><th>物理軸イベント</th><th>構え</th><th>飛出 / 空白</th><th>バルブ / 漏洩</th><th>発話 → 返答抜粋</th></tr>
-      </thead>
-      <tbody id="logTbody"><tr><td colspan="10" style="color:#93a3bc;text-align:center;padding:18px;">読み込み中...</td></tr></tbody>
-    </table>
-  </div>
-<script>
-let LAST_HASH = '';
-function esc(s){ return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
-async function fetchTelemetry(force=false){
-  if(!force && !document.getElementById('autoPollChk').checked) return;
-  try{
-    const r = await fetch('/api/dev/telemetry?limit=100');
-    const d = await r.json();
-    const sig = `${d.total_rows}_${d.file_bytes}_${d.turn_counter}_${d.exp_tag}_${d.mitsume_ear}_${d.append_only}_${d.ephemeral_sticky}_${d.floor}_${d.fatigue}_${d.drift}_${d.b1_phase}_${d.seen_chunks}_${d.affection_mode}`;
-    if(!force && sig === LAST_HASH) return;
-    LAST_HASH = sig;
-    document.getElementById('engBadge').textContent = `${(d.engine_backend||'').toUpperCase()} (${d.sanctuary_active ? "聖域2枠+" : "単一枠"} slots=${d.parallel_slots})`;
-    document.getElementById('logCountBadge').textContent = `${d.total_rows} turns (${(d.file_bytes/1024).toFixed(1)} KB)`;
-    const tagIn = document.getElementById('expTagIn');
-    if(document.activeElement !== tagIn) tagIn.value = d.exp_tag || '';
-    document.getElementById('devEarChk').checked = Boolean(d.mitsume_ear);
-    document.getElementById('devAppendChk').checked = Boolean(d.append_only);
-    document.getElementById('devStickyChk').checked = Boolean(d.ephemeral_sticky);
-    const axRow = document.getElementById('devAxisRow');
-    axRow.innerHTML = [
-      `<div class="ss-chip"><b>① 疲労</b> ${Math.round(Number(d.fatigue ?? 0)*100)}%</div>`,
-      `<div class="ss-chip"><b>② 飛出</b> ${Number(d.drift ?? 0).toFixed(2)}</div>`,
-      `<div class="ss-chip"><b>③ 既読枠</b> ${Number(d.seen_chunks ?? 0)}件</div>`,
-      `<div class="ss-chip"><b>B1</b> ${esc(d.b1_phase || 'normal')}</div>`,
-      `<div class="ss-chip"><b>赤い床</b> ${esc(d.love_form || d.floor || '愛着')}</div>`,
-    ].join('');
-    const rows = d.rows || [];
-    const last = rows.length ? rows[rows.length-1] : null;
-    const tpsRows = rows.filter(x => x.tok_per_sec != null && Number(x.tok_per_sec) > 0);
-    document.getElementById('k_kv').textContent = (last && last.kv_cache_ratio != null) ? `${(last.kv_cache_ratio*100).toFixed(1)}%` : '-';
-    document.getElementById('k_tps').textContent = tpsRows.length ? `${(tpsRows.reduce((a,x)=>a+Number(x.tok_per_sec),0)/tpsRows.length).toFixed(1)}` : '-';
-    document.getElementById('k_b1').textContent = d.b1_phase || 'normal';
-    document.getElementById('k_fat').textContent = `${Math.round(Number(d.fatigue ?? 0)*100)}% / ${Number(d.drift ?? 0).toFixed(2)}`;
-    document.getElementById('k_rel').textContent = `${d.affection_mode || '明晰×切磋'}`;
-    document.getElementById('k_sec').textContent = rows.length ? `${(rows.reduce((a,x)=>a+Number(x.sec||0),0)/rows.length).toFixed(2)}s` : '-';
-    const tb = document.getElementById('logTbody');
-    if(!rows.length){ tb.innerHTML = '<tr><td colspan="10" style="color:#93a3bc;text-align:center;padding:18px;">記録はまだありません。</td></tr>'; return; }
-    tb.innerHTML = rows.slice().reverse().map((x, idx) => {
-      const no = d.total_rows - idx;
-      const kv = x.kv_cache_ratio != null ? `${(x.kv_cache_ratio*100).toFixed(1)}%` : '-';
-      const kvColor = (x.kv_cache_ratio != null && x.kv_cache_ratio >= 0.85) ? '#34d399' : ((x.kv_cache_ratio === 0) ? '#fbbf24' : '#e6edf7');
-      const tpsTxt = (x.tok_per_sec != null && Number(x.tok_per_sec) > 0) ? ` (${Number(x.tok_per_sec).toFixed(1)}t/s)` : '';
-      const memInfo = `${x.recalled_ltm_count ? ' 記:'+x.recalled_ltm_count : ''}${x.seen_ptr_hits ? ' 圧x'+x.seen_ptr_hits : ''}`;
-      const leakCnt = (x.cn_leak_count || 0) + ((x.leak_flags || []).length);
-      const evTxt = (x.gov_events && x.gov_events.length) ? x.gov_events.join(' / ') : '巡航';
-      return `<tr>
-        <td class="mono">T${String(no).padStart(2,'0')}</td>
-        <td class="mono">${esc(String(x.ts||'').slice(11,19))}</td>
-        <td class="mono" style="color:#93c5fd;">${esc(x.exp_tag||'-')}</td>
-        <td class="mono">G${esc(x.gear)} / ${Number(x.sec||0).toFixed(2)}s${tpsTxt}</td>
-        <td class="mono" style="color:${kvColor};font-weight:700;">${kv}${memInfo}</td>
-        <td class="mono">${esc(evTxt)}</td>
-        <td>${esc(x.mood_expr || x.affection_mode || '-')}</td>
-        <td class="mono">${Number(x.drift_after??0).toFixed(2)} / 飛:${x.drift_count||0}${x.gap_mirror?' 🕳':''}</td>
-        <td class="mono" style="color:${leakCnt?'#f87171':(x.abacus_fixed?'#34d399':'#93a3bc')};">${esc(x.valve_delivery||'none')}${x.abacus_fixed?' 🧮':''}${leakCnt?' !'+leakCnt:''}</td>
-        <td class="excerpt"><div><b>U:</b> ${esc(x.user_excerpt||'')}</div>${x.reply_excerpt?`<div style="color:#93c5fd;margin-top:2px;"><b>A:</b> ${esc(x.reply_excerpt)}</div>`:''}</td>
-      </tr>`;
-    }).join('');
-  }catch(e){ document.getElementById('syncBadge').textContent = '通信待機中'; }
-}
-async function saveExpTag(){ const tag = document.getElementById('expTagIn').value.trim(); await fetch('/api/dev/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({exp_tag:tag})}); fetchTelemetry(true); }
-async function setMitsumeEar(enabled){ await fetch('/api/mitsume/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})}); fetchTelemetry(true); }
-async function setAppendOnly(enabled){ await fetch('/api/daytime_append/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})}); fetchTelemetry(true); }
-async function setEphemeralSticky(enabled){ await fetch('/api/ephemeral_sticky/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})}); fetchTelemetry(true); }
-async function clearGearLog(){ if(!confirm('gear_log.jsonl の記録をリセットしますか？')) return; await fetch('/api/dev/clear_log',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}); fetchTelemetry(true); }
-setInterval(()=>fetchTelemetry(false), 2000);
-fetchTelemetry(true);
-</script>
-</body>
-</html>"""
-
-
 def _append_gear_log(record: dict):
     try:
         _GEAR_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -4065,8 +3138,7 @@ def handle_chat(user_text, gear_override="auto", image_base64=""):
 
 
 def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""):
-    import time as _gtime
-    _gear_t0 = _gtime.perf_counter()
+    _gear_t0 = time.perf_counter()
     _raw_user_text = user_text
     user_text, _forced_gear, _gear_manual = _parse_gear_request(user_text, gear_override)
     _display_user_text = user_text
@@ -4142,7 +3214,6 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     _gov_rep = ring0.step_physical_governor(work, gear_num=_gear_num, b1_report=_min_b1, ask_loop_report=_ask_loop)
 
     _frozen_l01 = work.get("session_prefix_l0_l1")
-    _just_froze_l01 = False
     if not isinstance(_frozen_l01, list) or not _frozen_l01:
         _l1_seated, _l1_staging, _total_unplaced = build_session_l1_sections(work, max_seated=6, max_staging=3)
         _frozen_l01 = ring0.build_genesis_l0_messages(
@@ -4156,17 +3227,9 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         work["last_grey_count"] = _total_unplaced
         work["last_staging_sig"] = ring0.compute_staging_sig(work.get("pending_memories"))
         work["staging_sync_event"] = ""
-        _just_froze_l01 = True
 
-    _cur_grey_n = _count_unplaced_pending(work)
-    _cur_stg_sig = ring0.compute_staging_sig(work.get("pending_memories"))
-    _prev_stg_sig = str(work.get("last_staging_sig", "") or "")
-    _sync_ev_note = str(work.get("staging_sync_event", "") or "").strip()
     _grey_edge_block = ""
-    # Ver.10.9e: 仮置きは裏バッファ運用へ移行したため会話エッジ同期スタンプを停止
-    _grey_edge_block = ""
-    work["last_grey_count"] = _cur_grey_n
-    work["last_staging_sig"] = _cur_stg_sig
+    work["last_grey_count"] = _count_unplaced_pending(work)
     work["staging_sync_event"] = ""
 
     _est_extra = len(user_text) + len(saccade.get("prompt_block", ""))
@@ -4318,19 +3381,7 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     }
 
     _tn = len(work.get("history") or []) // 2
-    _fc = work.get("photon_folded_chunks") or []
-    _fi = int(work.get("photon_fold_idx", 0) or 0) if _fc else 0
-    _fm = _build_photon_chunk_messages(_fc) if _fc else []
-    _hist_msgs = []
-    for h in work["history"][_fi:]:
-        if h.get("role") == "user" and _ephemeral_sticky:
-            _hc = h.get("persistent_content", h.get("display", h["content"]))
-        elif _append_only:
-            _hc = h.get("content", h.get("display", ""))
-        else:
-            _hc = h.get("display", h["content"])
-        _hist_msgs.append({"role": h["role"], "content": _hc})
-    _prefix_msgs = list(_frozen_l01) + _fm + _hist_msgs
+    _prefix_msgs = _prefix_msgs_pre
 
     if _has_image:
         _raw_b64 = str(image_base64).strip()
@@ -4654,7 +3705,7 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
             _tok_per_sec = round(_comp_tok_val / float(_infer_sec_val), 1)
     _seen_ptr_hits = int(saccade.get("seen_ptr_hits", 0) or 0)
 
-    _gear_sec = round(_gtime.perf_counter() - _gear_t0, 2)
+    _gear_sec = round(time.perf_counter() - _gear_t0, 2)
     _gear_names = {1: "Gear1: ⚡爆速即応", 2: "Gear2: 🧭標準1パス鏡"}
     _gear_payload = {
         "gear": _gear_num,
@@ -5304,1024 +4355,6 @@ def _execute_sleep_dream_on_work(work):
 # 5. Web UI
 # ==============================================================================
 
-HTML_PAGE = r"""<!doctype html>
-<html lang="ja">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>半感情AI パートナー</title>
-<style>
-  :root { --bg:#12151c; --card:#1b202b; --line:#2c3445; --text:#e8edf7; --sub:#9aa7bd; --acc:#5ea2ff; --calm:#56c29b; --warm:#e5955a; --deep:#9d7cf2; --warn:#f28b82; }
-  * { box-sizing:border-box; }
-  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); display:flex; height:100vh; overflow:hidden; }
-  .left { flex:1.5; display:flex; flex-direction:column; border-right:1px solid var(--line); min-width:300px; }
-  .right { flex:1; max-width:460px; display:flex; flex-direction:column; background:#151922; min-width:310px; }
-  header { padding:10px 14px; border-bottom:1px solid var(--line); font-weight:700; font-size:13.5px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  #log { flex:1; overflow-y:auto; padding:14px; display:flex; flex-direction:column; gap:10px; }
-  .msg-wrap { display:flex; align-items:flex-start; gap:6px; max-width:92%; }
-  .msg-wrap.user { align-self:flex-end; flex-direction:row-reverse; }
-  .msg-wrap.assistant { align-self:flex-start; }
-  .msg-wrap.sys { align-self:center; max-width:96%; }
-  .msg { padding:9px 13px; border-radius:12px; line-height:1.65; white-space:pre-wrap; font-size:13.5px; }
-  .msg.user { background:#253552; }
-  .msg.assistant { background:var(--card); border:1px solid var(--line); }
-  .msg.sys { background:#1d2a24; border:1px solid #2e4a3d; color:#cdeee0; font-size:12.5px; }
-  .pin-btn { background:transparent; border:1px solid #2c3445; color:#9aa7bd; padding:3px 6px; font-size:11px; border-radius:6px; cursor:pointer; flex-shrink:0; margin-top:4px; }
-  .pin-btn:hover { background:#253047; color:#fff; }
-  .pin-btn.active { background:#3a2f59; border-color:#9d7cf2; color:#e9e1ff; }
-
-  .gear-inline-wrap { border-top:1px solid var(--line); background:#141923; }
-  .gear-inline-bar { display:flex; align-items:center; gap:5px; padding:6px 12px; flex-wrap:wrap; }
-  .gear-btn { border:1px solid #3c485e; background:#1c2331; color:#cbd5e1; border-radius:6px; padding:3px 9px; font-size:11.5px; cursor:pointer; font-weight:600; }
-  .gear-btn.active { background:#2563eb; border-color:#60a5fa; color:#fff; }
-  .gear-meta { font-size:11px; color:#94a3b8; }
-
-  .input-bar { display:flex; gap:8px; padding:10px 12px; border-top:1px solid var(--line); background:var(--card); }
-  textarea, input[type="text"], select { border-radius:8px; border:1px solid var(--line); background:#11151d; color:var(--text); padding:7px 9px; font-size:13px; font-family:inherit; }
-  .input-bar textarea { flex:1; resize:none; height:48px; }
-  button { border:none; border-radius:8px; padding:8px 11px; cursor:pointer; font-weight:600; color:#fff; background:var(--acc); font-size:12px; }
-  button:disabled { opacity:0.5; cursor:wait; }
-  button.calm { background:var(--calm); color:#0b1f17; }
-  button.warm { background:var(--warm); color:#231307; }
-  button.sub { background:#2c364a; color:var(--text); }
-  button.research { background:#2b5d8f; color:#e8f3ff; }
-
-  .tab-bar { display:flex; border-bottom:1px solid var(--line); background:#181d28; flex-shrink:0; }
-  .tab-btn { flex:1; border-radius:0; background:transparent; color:var(--sub); padding:10px 8px; font-size:12.5px; border-bottom:2px solid transparent; }
-  .tab-btn.active { color:#fff; border-bottom-color:var(--acc); background:#1f2636; }
-  .tab-pane { display:none; flex:1; overflow-y:auto; padding:12px; flex-direction:column; gap:10px; }
-  .tab-pane.active { display:flex; }
-
-  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:11px; }
-  .card h3 { margin:0 0 8px; font-size:12.5px; color:var(--sub); letter-spacing:0.03em; display:flex; justify-content:space-between; align-items:center; gap:6px; }
-  .lf-bar { display:inline-flex; gap:5px; align-items:center; }
-  .lf-btn { padding:4px 10px; font-size:11.5px; border-radius:7px; background:#141824; color:#cbd5e1; border:1px solid #39445c; cursor:pointer; }
-  .lf-btn.active { background:#4a232b; border-color:#f87171; color:#fff; box-shadow:0 0 0 1px rgba(248,113,113,0.28); }
-  .floor-pill { display:flex; justify-content:space-between; align-items:center; gap:6px; padding:6px 9px; margin-bottom:8px; border-radius:8px; background:#1d161c; border:1px solid #4c2a33; font-size:11.5px; color:#fecaca; }
-  .floor-pill button { padding:2px 8px; font-size:10.5px; border-radius:6px; background:#2c222a; color:#fde2e4; border:1px solid #59333d; }
-  .aff-grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; margin-bottom:8px; }
-  .aff-btn { padding:8px 7px; font-size:12px; border-radius:8px; background:#141a26; color:#cbd5e1; border:1px solid #2d384f; text-align:center; display:flex; flex-direction:column; align-items:center; gap:2px; }
-  .aff-btn .aff-sub { font-size:10px; color:#8fa0ba; font-weight:400; line-height:1.3; }
-  .aff-btn.active { background:#3a2852; border-color:#c084fc; color:#fff; box-shadow:0 0 0 1px rgba(192,132,252,0.3); }
-  .aff-btn.active .aff-sub { color:#e9d5ff; }
-
-  .meter { margin:6px 0; font-size:11.5px; }
-  .meter-row { display:flex; justify-content:space-between; margin-bottom:3px; }
-  .bar { height:7px; background:#0f131a; border-radius:4px; overflow:hidden; }
-  .fill { height:100%; transition:width 0.35s; }
-  .btns { display:grid; grid-template-columns:1fr 1fr; gap:7px; }
-  .list { margin:0; padding:0; list-style:none; font-size:12px; color:#cdd6e6; line-height:1.5; display:flex; flex-direction:column; gap:6px; }
-  .del-row { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; background:#121620; border:1px solid #262f42; border-radius:7px; padding:6px 8px; }
-  .del-row.pending { border-color:#4b3e6e; background:#191626; }
-  .del-txt { flex:1; word-break:break-word; }
-  .act-pair { display:flex; gap:4px; flex-shrink:0; }
-  .mini-ok { background:#1e4a3b; color:#9ff2d4; padding:2px 8px; font-size:11px; border-radius:6px; }
-  .mini-del { background:#3b2329; color:#ffb4b4; padding:2px 7px; font-size:11px; border-radius:6px; flex-shrink:0; }
-  .mini-clear { background:#2a3244; color:#cbd5e1; padding:3px 8px; font-size:11px; border-radius:6px; }
-  .mini-res { background:#243a5e; color:#b6d5ff; padding:2px 7px; font-size:11px; border-radius:6px; }
-  .doc-form { display:flex; flex-direction:column; gap:6px; margin-bottom:8px; }
-  .doc-form textarea { height:64px; resize:vertical; font-size:12px; }
-  .dropzone { border:1.5px dashed #3c4a66; border-radius:8px; padding:9px; text-align:center; font-size:11.5px; color:#9eb2d1; background:#121620; cursor:pointer; }
-  .dropzone.over { border-color:#56c29b; background:#162421; color:#d8fff0; }
-  .chk-row { display:flex; align-items:center; gap:6px; font-size:11.5px; color:#9aa7bd; cursor:pointer; }
-  .badge { font-size:10px; padding:1px 6px; border-radius:99px; background:#273147; color:#9ec5ff; }
-  .badge.dyn { background:#223a35; color:#8ce5c4; }
-  .meta { font-size:11.5px; color:var(--sub); line-height:1.55; white-space:pre-wrap; }
-  .grey-btn { width:100%; margin-top:8px; padding:8px 11px; border-radius:8px; font-size:12px; font-weight:600; display:flex; justify-content:space-between; align-items:center; background:#1c2331; color:#cbd5e1; border:1px solid #334155; }
-  .grey-btn.thin { background:#1e2636; border-color:#4b5563; color:#e2e8f0; }
-  .grey-btn.cloudy { background:#2a2620; border-color:#b48a4e; color:#fde68a; }
-  .grey-btn.dense { background:#352024; border-color:#e06c75; color:#fecaca; }
-  .modal-bg { display:none; position:fixed; inset:0; background:rgba(8,10,15,0.72); z-index:100; align-items:center; justify-content:center; padding:18px; }
-  .modal-bg.open { display:flex; }
-  .modal-box { width:min(680px, 96vw); max-height:84vh; display:flex; flex-direction:column; background:#171c26; border:1px solid #3c485e; border-radius:12px; box-shadow:0 18px 48px rgba(0,0,0,0.55); overflow:hidden; }
-  .modal-hdr { padding:12px 16px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; gap:10px; background:#1b2230; }
-  .modal-body { padding:14px 16px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
-  .stg-card { background:#121620; border:1px solid #334155; border-radius:9px; padding:11px 12px; display:flex; flex-direction:column; gap:7px; }
-  .stg-card.warn { border-color:#b48a4e; background:#1c1916; }
-  .stg-claim { font-size:13px; color:#eef2fa; line-height:1.55; }
-  .stg-audit { font-size:11.5px; color:#fde68a; background:#2b2316; border:1px solid #594624; border-radius:6px; padding:5px 8px; line-height:1.45; }
-  .stg-audit.ok { color:#8ce5c4; background:#142822; border-color:#265042; }
-  .stg-actions { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
-  .inline-act-wrap { align-self:flex-start; max-width:92%; }
-  .inline-act-card { background:#182030; border:1px solid #3c4d6b; border-radius:10px; padding:9px 12px; display:flex; flex-direction:column; gap:6px; font-size:12px; color:#d8e3f5; }
-  .inline-act-card.done { background:#152420; border-color:#2d5a4b; color:#bfead9; }
-  .inline-act-row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
-  .inline-act-meta { font-size:11px; color:#94a3b8; }
-  .undo-banner { background:#24211a; border:1px solid #8a6d3b; color:#fde68a; border-radius:8px; padding:8px 11px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:12px; }
-  @media (max-width:860px){ body{flex-direction:column;height:auto;overflow:auto;} .right{max-width:none;height:auto;} #log{min-height:48vh;} }
-
-  details.q-fold { border:1px solid #2a3346; border-radius:8px; background:#141a25; margin-top:6px; overflow:hidden; }
-  details.q-fold summary { cursor:pointer; list-style:none; display:flex; align-items:center; justify-content:space-between; padding:7px 10px; font-size:12px; font-weight:600; color:#d7e0f2; user-select:none; }
-  details.q-fold summary::-webkit-details-marker { display:none; }
-  details.q-fold summary .q-caret::before { content:"▸"; display:inline-block; margin-right:6px; color:#8b97ad; transition:transform .15s ease; }
-  details.q-fold[open] summary .q-caret::before { transform:rotate(90deg); }
-  details.q-fold .list { margin:0; padding:0 8px 8px; }
-  details.q-fold .del-row { align-items:flex-start; gap:8px; padding:7px 8px; }
-  details.q-fold .del-txt { font-size:12px; line-height:1.55; white-space:normal; word-break:break-word; }
-  .q-empty { color:#7f8ca3; font-size:11.5px; padding:4px 4px 2px; list-style:none; }
-</style>
-</head>
-<body>
-  <div class="left">
-    <header>
-      <span id="hdrTitle">半感情AI パートナー</span>
-      <span id="status" style="font-size:12px;color:#9aa7bd;">待機中</span>
-    </header>
-    <div id="log"></div>
-
-    <!-- 自己紹介バー：AIの名前【】・呼ばれ方【】・赤い床の輪郭（女性的=愛着 / 男性的=愛護） -->
-    <div id="genesisCard" style="display:none;margin:0 12px 8px;padding:11px 13px;background:#1a2234;border:1px solid #4c6ef5;border-radius:10px;font-size:12.5px;line-height:1.6;">
-      <div style="font-weight:700;color:#dbeafe;margin-bottom:6px;">👋 自己紹介（L0輪郭の初期設定）</div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;">
-        <span>AIの名前</span>
-        <input id="genAiName" type="text" value="りん" placeholder="例: りん" style="width:92px;padding:5px 8px;">
-        <span>呼ばれ方</span>
-        <input id="genUserCall" type="text" value="先輩" placeholder="例: 先輩" style="width:92px;padding:5px 8px;">
-        <span>赤い床</span>
-        <div class="lf-bar">
-          <button type="button" class="lf-btn active" data-lf="愛着" onclick="selectGenesisLoveForm('愛着')">🌸 女性的（愛着）</button>
-          <button type="button" class="lf-btn" data-lf="愛護" onclick="selectGenesisLoveForm('愛護')">🛡️ 男性的（愛護）</button>
-        </div>
-        <button type="button" class="calm" style="margin-left:auto;" onclick="submitGenesisIntro()">保存してはじめる</button>
-      </div>
-      <div id="genFloorPreview" style="font-size:11px;color:#fecaca;">輪郭: ぽかぽか寄り添う愛着の赤い床（L0固定・会話中不変）</div>
-    </div>
-
-    <div id="imgPreviewBar" style="display:none;padding:5px 12px;background:#192233;border-top:1px solid var(--line);font-size:11.5px;color:#9ec5ff;align-items:center;gap:8px;">
-      <span id="imgPreviewName">📷 画像添付中</span>
-      <button type="button" class="mini-del" style="margin-left:auto;" onclick="clearAttachedImage()">× 解除</button>
-    </div>
-    <div class="input-bar">
-      <input id="chatImgInput" type="file" accept="image/*" style="display:none;" onchange="handleChatImageSelect(this.files)">
-      <button type="button" class="sub" title="画像・スクショを添付（Ctrl+V貼り付けも可）" onclick="document.getElementById('chatImgInput').click()">📷</button>
-      <textarea id="input" placeholder="メッセージを入力（Ctrl+Enterで送信 / Ctrl+Vでスクショ貼付）"></textarea>
-      <button id="sendBtn" onclick="sendChat()">送信</button>
-    </div>
-  </div>
-
-  <div class="right">
-    <div class="tab-bar">
-      <button type="button" class="tab-btn active" onclick="switchTab('tab-main', this)">いま・資料</button>
-      <button type="button" class="tab-btn" onclick="switchTab('tab-memory', this)">記憶・知識</button>
-    </div>
-
-    <!-- メイン：対話スタイル・疲労度・キャッシュ再利用率・資料取り込み・自己紹介・履歴リセット -->
-    <div id="tab-main" class="tab-pane active">
-      <div class="card">
-        <h3><span id="triadTitle">自律状態：基準（しっくり×すぱっと基準）</span><span class="badge dyn" id="kvRateBadge">キャッシュ再利用: -</span></h3>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 4px;">
-          <span class="badge dyn" id="fogBadge">視界: -</span>
-          <span class="badge" id="lightBadge" style="display:none;">手元: -</span>
-        </div>
-        <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
-          <div class="meter" style="flex:1;margin:0;">
-            <div class="meter-row"><span id="feelText">疲労度（睡眠で回復）</span><span id="v_fat">-</span></div>
-            <div class="bar"><div id="b_fat" class="fill" style="background:#9d7cf2;width:0%"></div></div>
-          </div>
-          <button style="white-space:nowrap;flex-shrink:0;padding:7px 11px;font-size:11.5px;" class="warm" onclick="doSleep()">🌙 睡眠＆夢を実行</button>
-        </div>
-        <button type="button" id="openStagingBtn" class="grey-btn" style="display:none;" onclick="openStagingModal()">
-          <span id="openStagingLabel">📝 未開封の仮置きを確認</span>
-          <span class="badge" id="openStagingCount">0件</span>
-        </button>
-      </div>
-
-      <div class="card">
-        <h3><span>📌 固定した共有メモ</span><span class="badge" id="anchorCount">0件</span></h3>
-        <ul class="list" id="anchorList"></ul>
-      </div>
-
-      <div class="card">
-        <h3><span>📄 資料・PDF取り込み</span><span class="badge" id="chunkBadge">0件</span></h3>
-        <div class="doc-form">
-          <div id="dropzone" class="dropzone" onclick="document.getElementById('pdfInput').click()">
-            📄 PDF / TXT / MD をここへドロップ（またはクリック）
-            <input id="pdfInput" type="file" accept=".pdf,.txt,.md" style="display:none;" onchange="handleFileSelect(this.files)">
-          </div>
-          <label class="chk-row"><input id="skipRefChk" type="checkbox" checked> 論文の参考文献(References)を自動スキップ</label>
-          <input id="docTitle" type="text" placeholder="タイトル（PDF時は空欄ならファイル名）">
-          <textarea id="docText" placeholder="テキストを直接貼り付けて追加もできます"></textarea>
-          <div class="btns">
-            <button class="calm" onclick="ingestDoc()">テキストを追加</button>
-            <button class="sub" onclick="clearAllDocs()">資料を全消去</button>
-          </div>
-        </div>
-        <ul class="list" id="docList"></ul>
-      </div>
-
-      <div class="card">
-        <h3><span>🌙 夢のログ</span><span class="act-pair"><button type="button" id="researchTopBtn" class="mini-res" onclick="researchQuestion(null)">🔎 調査(1件)</button><button type="button" class="mini-clear" onclick="clearAllQuestions()">全消去</button></span></h3>
-        <details id="qResearchBox" class="q-fold">
-          <summary><span><span class="q-caret"></span>🔎 調査ログ</span><span class="badge dyn" id="qResearchCount">0件</span></summary>
-          <ul class="list" id="qResearchList"></ul>
-        </details>
-        <details id="qSleepBox" class="q-fold">
-          <summary><span><span class="q-caret"></span>💤 寝言ログ</span><span class="badge" id="qSleepCount">0件</span></summary>
-          <ul class="list" id="qSleepList"></ul>
-        </details>
-      </div>
-
-      <div class="card">
-        <h3><span>プロフィール・履歴管理</span></h3>
-        <div id="genesisSummary" class="meta" style="margin-bottom:8px;">-</div>
-        <div class="btns">
-          <button type="button" class="sub" onclick="reopenGenesisIntro()">👋 自己紹介をやり直す</button>
-          <button type="button" class="calm" onclick="resetHistoryClean()">🧹 履歴リセット</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- サブ：記憶・睡眠などの裏知識 -->
-    <div id="tab-memory" class="tab-pane">
-      <div class="card">
-        <h3><span>引き継いでいる長期記憶</span><button type="button" class="mini-clear" onclick="clearAllMemory()">全消去</button></h3>
-        <ul class="list" id="memList"></ul>
-      </div>
-    </div>
-  </div>
-
-  <!-- オンデマンド仮置きメモ確認モーダル（右パネル常駐リストを廃止し、必要なときだけ広く開く） -->
-  <div id="stagingModal" class="modal-bg" onclick="if(event.target===this) closeStagingModal()">
-    <div class="modal-box">
-      <div class="modal-hdr">
-        <div>
-          <div style="font-weight:700;font-size:14px;color:#eef2fa;">📝 机の端の未開封の仮置き</div>
-          <div id="stagingModalSub" style="font-size:11.5px;color:#9aa7bd;margin-top:2px;">-</div>
-        </div>
-        <div style="display:flex;gap:6px;align-items:center;">
-          <button type="button" class="sub" style="padding:5px 9px;font-size:11.5px;" onclick="askAiAboutStaging()">💬 会話で相談する</button>
-          <button type="button" class="mini-clear" onclick="clearAllPending()">全部流す</button>
-          <button type="button" class="mini-del" onclick="closeStagingModal()">閉じる</button>
-        </div>
-      </div>
-      <div id="stagingModalBody" class="modal-body"></div>
-    </div>
-  </div>
-
-<script>
-let LAST_STATE = null;
-window.__gearOverride = 'auto';
-window.__pendingImageB64 = '';
-const logEl = document.getElementById('log');
-const statusEl = document.getElementById('status');
-const inputEl = document.getElementById('input');
-
-window.__genLoveForm = '愛着';
-const STYLE_LABELS = {
-  'base': '基準', '基準': '基準', 'normal': '基準',
-  'explore': '探求', '探求': '探求', 'audit': '探求',
-  'ideate': '発想', '発想': '発想', 'boost': '発想'
-};
-function selectGenesisLoveForm(lf) {
-  window.__genLoveForm = (lf === '愛護') ? '愛護' : '愛着';
-  document.querySelectorAll('.lf-btn').forEach(b => b.classList.toggle('active', b.dataset.lf === window.__genLoveForm));
-  const prev = document.getElementById('genFloorPreview');
-  if (prev) {
-    prev.textContent = (window.__genLoveForm === '愛護') ? '輪郭: のびのび見守る愛護の赤い床（L0固定・会話中不変）' : '輪郭: ぽかぽか寄り添う愛着の赤い床（L0固定・会話中不変）';
-  }
-}
-
-function switchTab(tabId, btn) {
-  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  const target = document.getElementById(tabId);
-  if (target) target.classList.add('active');
-  if (btn) btn.classList.add('active');
-}
-
-window.__gearOverride = 'auto';
-function selectGearMode() {
-  window.__gearOverride = 'auto';
-}
-
-function addMsg(role, text) {
-  const wrap = document.createElement('div');
-  wrap.className = 'msg-wrap ' + role;
-  const d = document.createElement('div');
-  d.className = 'msg ' + role;
-  d.textContent = text;
-  wrap.appendChild(d);
-  if (role === 'user') {
-    const pin = document.createElement('button');
-    pin.type = 'button';
-    pin.className = 'pin-btn';
-    pin.textContent = '📌';
-    pin.title = '大切な前提メモとして固定／解除';
-    const pinned = LAST_STATE && (LAST_STATE.pinned_anchors || []).includes(text.slice(0, 260));
-    if (pinned) pin.classList.add('active');
-    pin.onclick = () => toggleAnchor(text);
-    wrap.appendChild(pin);
-  }
-  logEl.appendChild(wrap);
-  logEl.scrollTop = logEl.scrollHeight;
-}
-
-function renderState(st, rebuildLog=false) {
-  LAST_STATE = st;
-  const a = st.ans || {fatigue: 0.05};
-  const m = st.last_meta || {};
-  const tr = st.affection_triad || {love_form:'愛着', floor:'愛着', mode:'base'};
-  const loveForm = tr.love_form || tr.floor || '愛着';
-  const lovePersona = loveForm === '愛護' ? '男性的（愛護）' : '女性的（愛着）';
-  const mode = tr.mode || 'base';
-  const gen = st.genesis_memory || {};
-
-  if (gen.ai_name) {
-    document.getElementById('hdrTitle').textContent = `${gen.ai_name} — 半感情AI パートナー`;
-  }
-
-  document.getElementById('triadTitle').textContent = `自律状態：${STYLE_LABELS[mode] || mode}（${tr.mood_expr || mode}）`;
-
-  const fatPct = Math.min(100, Math.round((a.fatigue || 0) * 100));
-  document.getElementById('v_fat').textContent = `${fatPct}%`;
-  document.getElementById('b_fat').style.width = `${fatPct}%`;
-  document.getElementById('b_fat').style.background = fatPct >= 72 ? '#e5955a' : '#9d7cf2';
-  document.getElementById('feelText').textContent = fatPct >= 72 ? '疲労度（そろそろ睡眠がおすすめ）' : '疲労度（睡眠で回復）';
-
-  const kvPct = m.kv_cache_ratio != null ? `${Math.round(m.kv_cache_ratio * 100)}%` : '-';
-  document.getElementById('kvRateBadge').textContent = `キャッシュ再利用: ${kvPct}`;
-  const cl = st.clarity_lightness || {};
-  const fb = document.getElementById('fogBadge');
-  const lb = document.getElementById('lightBadge');
-  if (fb) fb.textContent = `視界: ${cl.fog_label || '霧なし'}`;
-  if (lb) {
-    lb.textContent = `手元: ${cl.light_label || '軽い'}`;
-    lb.style.background = cl.light_status === 'heavy' ? '#4a252a' : (cl.light_status === 'mid' ? '#3a3222' : '#223a35');
-    lb.style.color = cl.light_status === 'heavy' ? '#fecaca' : (cl.light_status === 'mid' ? '#fde68a' : '#8ce5c4');
-  }
-
-  const docs = st.docs || [];
-  document.getElementById('chunkBadge').textContent = `${docs.length}件 (${st.doc_chunk_total || 0}枠)`;
-  const dl = document.getElementById('docList');
-  dl.innerHTML = '';
-  docs.forEach(d => {
-    const li = document.createElement('li'); li.className = 'del-row';
-    const sp = document.createElement('span'); sp.className = 'del-txt';
-    sp.textContent = `${d.title}（${d.chunk_count}枠）`;
-    const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'mini-del'; btn.textContent = '×';
-    btn.onclick = () => deleteDoc(d.doc_id);
-    li.appendChild(sp); li.appendChild(btn); dl.appendChild(li);
-  });
-
-  const gCard = document.getElementById('genesisCard');
-  if (gCard) {
-    const needIntro = !gen.completed;
-    gCard.style.display = needIntro ? 'block' : 'none';
-    if (needIntro) {
-      if (gen.ai_name) document.getElementById('genAiName').value = gen.ai_name;
-      if (gen.user_call) document.getElementById('genUserCall').value = gen.user_call;
-      selectGenesisLoveForm(gen.love_form || loveForm || '愛着');
-    }
-  }
-  const gSum = document.getElementById('genesisSummary');
-  if (gSum) {
-    gSum.textContent = gen.completed
-      ? `AIの名前【${gen.ai_name || 'りん'}】 ／ 呼ばれ方【${gen.user_call || '先輩'}】 ／ 赤い床【${lovePersona}】`
-      : 'チャット欄下の「自己紹介」から名前・呼ばれ方・赤い床（愛着/愛護）を設定してください。';
-  }
-
-  const pendings = st.pending_memories || [];
-  const gTier = cl.grey_tier || (pendings.length === 0 ? 'clear' : (pendings.length <= 2 ? 'thin' : (pendings.length <= 4 ? 'cloudy' : 'dense')));
-  const gUi = cl.grey_ui_label || `仮置き(${pendings.length})`;
-  [['openStagingBtn','openStagingLabel','openStagingCount']].forEach(([bId, lId, cId]) => {
-    const bEl = document.getElementById(bId);
-    const lEl = document.getElementById(lId);
-    const cEl = document.getElementById(cId);
-    if (bEl) bEl.className = 'grey-btn ' + (gTier === 'clear' ? '' : gTier);
-    if (lEl) lEl.textContent = pendings.length > 0 ? `📝 ${gUi}を確認` : '📝 未開封の仮置き（整理済み）';
-    if (cEl) cEl.textContent = `${pendings.length}件`;
-  });
-  renderStagingModalBody(st);
-
-  const anchors = st.pinned_anchors || [];
-  document.getElementById('anchorCount').textContent = `${anchors.length}件`;
-  const al = document.getElementById('anchorList');
-  al.innerHTML = '';
-  if (anchors.length === 0) {
-    al.innerHTML = '<li style="color:#8b97ad;">会話の横にある「📌」を押すと共有メモとして固定できます</li>';
-  } else {
-    anchors.forEach(txt => {
-      const li = document.createElement('li'); li.className = 'del-row';
-      const sp = document.createElement('span'); sp.className = 'del-txt'; sp.textContent = txt;
-      const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'mini-del'; btn.textContent = '×';
-      btn.onclick = () => toggleAnchor(txt);
-      li.appendChild(sp); li.appendChild(btn); al.appendChild(li);
-    });
-  }
-
-  const ml = document.getElementById('memList'); ml.innerHTML = '';
-  const memItems = st.long_term_memory_items || (st.long_term_memory || []).map((x, idx) => ({id:'', text:x, display_text:x, idx}));
-  memItems.forEach((item, idx) => {
-    const li = document.createElement('li'); li.className = 'del-row';
-    const sp = document.createElement('span'); sp.className = 'del-txt';
-    sp.textContent = item.display_text || item.text || '';
-    const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'mini-del'; btn.textContent = '×';
-    btn.onclick = () => deleteMemoryItem(item, idx);
-    li.appendChild(sp); li.appendChild(btn); ml.appendChild(li);
-  });
-
-  const qResList = document.getElementById('qResearchList');
-  const qSlpList = document.getElementById('qSleepList');
-  const qResCntEl = document.getElementById('qResearchCount');
-  const qSlpCntEl = document.getElementById('qSleepCount');
-  const qTopBtn = document.getElementById('researchTopBtn');
-  if (qResList) qResList.innerHTML = '';
-  if (qSlpList) qSlpList.innerHTML = '';
-
-  const _isSleepTalkQuestion = (qText) => {
-    const t = String(qText || '').trim();
-    if (!t) return true;
-    const nonTechKata = new Set([
-      'アイデンティティ','ニュアンス','プリント','プロフィール','メッセージ','イメージ',
-      'ムード','テキスト','リズム','テンポ','バランス','キャラクター','コミュニケーション',
-      'パーソナルスペース','ポジション','タイミング','スタンス'
-    ]);
-    const hasLatinTerm = /\b(?!(?:AI|OK|NG|UI|OS)\b)[A-Za-z][A-Za-z0-9._+-]{1,}\b/.test(t);
-    const kataMatches = t.match(/[ァ-ヶー]{4,}/g) || [];
-    const hasDomainKata = kataMatches.some(w => !nonTechKata.has(w));
-    const hasFactCue = /(?:規格|仕様|歴史|由来|法律|論文|実験|アルゴリズム|仕組み|原理|手法|手順|エラー|設定|性能|価格|統計|研究|効果|ベンチマーク|メモリ|キャッシュ|モデル|GPU|CPU|API)/.test(t);
-    const hasSelfDreamCue = /(?:この夢|私自身|私の記憶|誰かの想像|創作物|名前|呼称|呼び方|境界線|宙吊り|距離感|アイデンティティ|刻印|守護|支配|気持ち|輪郭|赤い床|プリント|溶け|れんだ|ねおん|先輩|りんちゃん)/.test(t);
-    if (hasLatinTerm || hasDomainKata || (hasFactCue && !hasSelfDreamCue)) return false;
-    if (hasSelfDreamCue) return true;
-    return !hasFactCue;
-  };
-
-  const resItems = [];
-  const slpItems = [];
-  (st.questions || []).forEach((q, idx) => {
-    if (_isSleepTalkQuestion(q)) slpItems.push({q, idx});
-    else resItems.push({q, idx});
-  });
-
-  if (qResCntEl) qResCntEl.textContent = `${resItems.length}件`;
-  if (qSlpCntEl) qSlpCntEl.textContent = `${slpItems.length}件`;
-  if (qTopBtn) qTopBtn.textContent = resItems.length > 0 ? `🔎 調査(${resItems.length}件)` : '🔎 調査(0件)';
-
-  const _appendQRows = (ul, rows, allowResearch, emptyMsg) => {
-    if (!ul) return;
-    if (!rows.length) {
-      const em = document.createElement('li');
-      em.className = 'q-empty';
-      em.textContent = emptyMsg;
-      ul.appendChild(em);
-      return;
-    }
-    rows.forEach(({q, idx}) => {
-      const li = document.createElement('li'); li.className = 'del-row';
-      const sp = document.createElement('span'); sp.className = 'del-txt'; sp.textContent = q;
-      const pair = document.createElement('span'); pair.className = 'act-pair';
-      if (allowResearch) {
-        const rBtn = document.createElement('button'); rBtn.type = 'button'; rBtn.className = 'mini-res'; rBtn.textContent = '🔎'; rBtn.onclick = () => researchQuestion(idx);
-        pair.appendChild(rBtn);
-      }
-      const dBtn = document.createElement('button'); dBtn.type = 'button'; dBtn.className = 'mini-del'; dBtn.textContent = '×'; dBtn.onclick = () => deleteQuestionItem(idx);
-      pair.appendChild(dBtn);
-      li.appendChild(sp); li.appendChild(pair); ul.appendChild(li);
-    });
-  };
-  _appendQRows(qResList, resItems, true, '調査対象の疑問はまだありません');
-  _appendQRows(qSlpList, slpItems, false, '寝言ログはまだありません');
-
-  if (rebuildLog) {
-    logEl.innerHTML = '';
-    // Ver.10.9: L0原点記憶は裏アンカー専用とし、履歴クリア後のチャット画面へ挨拶を描画しない
-    if (!gen.completed) {
-      addMsg('assistant', 'はじめまして！下の欄からAIの名前と、あなたの呼ばれ方を教えてくれる？');
-    }
-    (st.history || []).forEach(h => addMsg(h.role, h.display || h.content));
-  }
-}
-
-function setBusy(flag, label) {
-  statusEl.textContent = label;
-  document.querySelectorAll('button').forEach(b => b.disabled = flag);
-}
-
-async function init() {
-  const r = await fetch('/api/state');
-  renderState(await r.json(), true);
-}
-
-async function submitGenesisIntro() {
-  const ai_name = (document.getElementById('genAiName').value || '').trim();
-  const user_call = (document.getElementById('genUserCall').value || '').trim();
-  if (!ai_name || !user_call) {
-    addMsg('sys', 'AIの名前と呼ばれ方の両方を入力してね。');
-    return;
-  }
-  setBusy(true, '自己紹介を保存しています...');
-  try {
-    const r = await fetch('/api/genesis/complete', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({ai_name, user_call, ai_first_person: ai_name, love_form: window.__genLoveForm || '愛着'})
-    });
-    const d = await r.json();
-    if (d.error) throw new Error(d.error);
-    renderState(d.state, true);
-  } catch (e) {
-    addMsg('sys', 'エラー: ' + e.message);
-  } finally { setBusy(false, '待機中'); }
-}
-
-function reopenGenesisIntro() {
-  const gCard = document.getElementById('genesisCard');
-  if (gCard) {
-    gCard.style.display = 'block';
-    const g = (LAST_STATE && LAST_STATE.genesis_memory) || {};
-    if (g.ai_name) document.getElementById('genAiName').value = g.ai_name;
-    if (g.user_call) document.getElementById('genUserCall').value = g.user_call;
-    selectGenesisLoveForm(g.love_form || (LAST_STATE && LAST_STATE.affection_triad && LAST_STATE.affection_triad.love_form) || '愛着');
-    document.getElementById('genAiName').focus();
-  }
-}
-
-async function resetHistoryClean() {
-  if (!confirm('今の会話履歴をリセットしますか？（大切な長期記憶や取り込んだ資料はそのまま引き継がれます）')) return;
-  await fetch('/api/history/clear', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
-  location.reload();
-}
-
-async function sendChat() {
-  if (LAST_STATE && LAST_STATE.genesis_memory && !LAST_STATE.genesis_memory.completed) {
-    reopenGenesisIntro();
-    addMsg('sys', '先に下の「自己紹介」から名前と呼ばれ方を保存してね。');
-    return;
-  }
-  const text = inputEl.value.trim();
-  const imgB64 = window.__pendingImageB64 || '';
-  if (!text && !imgB64) return;
-  inputEl.value = '';
-  clearAttachedImage();
-  addMsg('user', imgB64 ? `[📷画像] ${text || '(画像提示)'}` : text);
-  setBusy(true, '考え中...');
-  try {
-    const r = await fetch('/api/chat', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({message: text, gear: (window.__gearOverride || 'auto'), image_base64: imgB64})
-    });
-    const d = await r.json();
-    if (d.error) throw new Error(d.error);
-    addMsg('assistant', d.reply);
-    if (d.staging_action) addStagingActionCard(d.staging_action);
-    if (d.conflict_action) addConflictActionCard(d.conflict_action);
-    if (d.resolved_note) addMsg('sys', d.resolved_note);
-    renderState(d.state, false);
-  } catch (e) {
-    addMsg('sys', 'エラー: ' + e.message);
-  } finally { setBusy(false, '待機中'); }
-}
-
-async function toggleAnchor(text) {
-  setBusy(true, '共有メモ更新中...');
-  try {
-    const r = await fetch('/api/anchor/toggle', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})});
-    const d = await r.json(); if (d.error) throw new Error(d.error);
-    renderState(d.state, true);
-  } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); }
-}
-
-async function ingestDoc() {
-  const title = document.getElementById('docTitle').value.trim() || '資料';
-  const text = document.getElementById('docText').value.trim();
-  const skipRef = document.getElementById('skipRefChk').checked;
-  if (!text) return;
-  setBusy(true, '資料を取り込み中...');
-  try {
-    const r = await fetch('/api/docs/ingest', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({title, text, skip_references: skipRef})});
-    const d = await r.json(); if (d.error) throw new Error(d.error);
-    document.getElementById('docTitle').value = ''; document.getElementById('docText').value = '';
-    addMsg('sys', d.message); renderState(d.state, false);
-  } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); }
-}
-
-function handleFileSelect(files) {
-  if (!files || !files.length) return;
-  const file = files[0];
-  if (file.size > 25 * 1024 * 1024) { addMsg('sys', 'エラー: 25MB以下にしてください'); return; }
-  const reader = new FileReader();
-  reader.onload = async () => {
-    const title = document.getElementById('docTitle').value.trim();
-    const skipRef = document.getElementById('skipRefChk').checked;
-    setBusy(true, `${file.name} を読み込み中...`);
-    try {
-      const r = await fetch('/api/docs/ingest_pdf', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:file.name, title, data_base64:reader.result, skip_references:skipRef})});
-      const d = await r.json(); if (d.error) throw new Error(d.error);
-      document.getElementById('docTitle').value = ''; document.getElementById('pdfInput').value = '';
-      addMsg('sys', d.message); renderState(d.state, false);
-    } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); }
-  };
-  reader.readAsDataURL(file);
-}
-
-const dz = document.getElementById('dropzone');
-dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('over'); });
-dz.addEventListener('dragleave', () => dz.classList.remove('over'));
-dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('over'); if (e.dataTransfer && e.dataTransfer.files) handleFileSelect(e.dataTransfer.files); });
-
-async function deleteDoc(docId) { setBusy(true, '削除中...'); try { const r = await fetch('/api/docs/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({doc_id:docId})}); const d = await r.json(); if (d.error) throw new Error(d.error); renderState(d.state, false); } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); } }
-async function clearAllDocs() { if (!confirm('追加した資料をすべて消去しますか？')) return; setBusy(true, '消去中...'); try { const r = await fetch('/api/docs/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({clear_all:true})}); const d = await r.json(); if (d.error) throw new Error(d.error); addMsg('sys', '資料を全消去しました。'); renderState(d.state, false); } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); } }
-
-async function doSleep() {
-  setBusy(true, '睡眠と記憶整理を実行中...');
-  try {
-    const r = await fetch('/api/sleep_dream', {method:'POST'});
-    const d = await r.json(); if (d.error) throw new Error(d.error);
-    addMsg('sys', '【睡眠メモ】\n' + d.sleep_summary + '\n\n【見た夢】\n' + d.dream);
-    renderState(d.state, false);
-  } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); }
-}
-
-async function approvePending(pendId) { setBusy(true, '記憶へ保存中...'); try { const r = await fetch('/api/memory/pending/approve', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:pendId})}); const d = await r.json(); if (d.error) throw new Error(d.error); addMsg('sys', d.message); renderState(d.state, false); } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); } }
-async function rejectPending(pendId) { setBusy(true, '破棄中...'); try { const r = await fetch('/api/memory/pending/reject', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:pendId})}); const d = await r.json(); if (d.error) throw new Error(d.error); renderState(d.state, false); } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); } }
-async function savePendingInline(pendId, claimVal, condVal) { setBusy(true, '保存中...'); try { const r = await fetch('/api/memory/pending/edit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:pendId, claim:claimVal, condition:condVal})}); const d = await r.json(); if (d.error) throw new Error(d.error); renderState(d.state, false); } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); } }
-async function clearAllPending() { if (!confirm('記憶候補をすべて破棄しますか？')) return; setBusy(true, '破棄中...'); try { const r = await fetch('/api/memory/pending/reject', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({clear_all:true})}); const d = await r.json(); if (d.error) throw new Error(d.error); renderState(d.state, false); } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); } }
-async function deleteMemoryItem(item, idx) {
-  const isObj = item && typeof item === 'object';
-  const needGuard = isObj && (item.weight === 'unknown' || item.weight === 'heavy' || item.is_core);
-  if (needGuard) {
-    const tag = item.is_core ? 'コア記憶' : (item.weight === 'unknown' ? '重さ不明(不明≠軽ロック)' : '重い記憶');
-    if (!confirm(`この記憶は【${tag}】として保護されています。本当に削除しますか？`)) return;
-  }
-  const payload = isObj ? {id: item.id || null, text: item.text || null, user_confirmed: true} : {index: item, user_confirmed: true};
-  setBusy(true, '削除中...');
-  try {
-    const r = await fetch('/api/memory/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
-    const d = await r.json(); if (d.error) throw new Error(d.error);
-    renderState(d.state, false);
-  } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); }
-}
-async function clearAllMemory() {
-  const items = (LAST_STATE && LAST_STATE.long_term_memory_items) || [];
-  const protCnt = items.filter(x => x.is_core || x.weight === 'unknown' || x.weight === 'heavy').length;
-  let userConfirmed = true;
-  if (protCnt > 0) {
-    if (!confirm(`保護対象の記憶（コア・重・不明）が ${protCnt} 件含まれています。\nOK＝保護対象も含めてすべて消去 ／ キャンセル＝通常記憶だけ整理するか中止`)) {
-      if (!confirm('保護対象（コア・重・不明）は残して、通常の記憶だけ消去しますか？')) return;
-      userConfirmed = false;
-    }
-  } else {
-    if (!confirm('長期記憶を全消去しますか？')) return;
-  }
-  setBusy(true, '消去中...');
-  try {
-    const r = await fetch('/api/memory/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({clear_all:true, user_confirmed: userConfirmed})});
-    const d = await r.json(); if (d.error) throw new Error(d.error);
-    renderState(d.state, false);
-  } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); }
-}
-async function deleteQuestionItem(idx) { setBusy(true, '削除中...'); try { const r = await fetch('/api/questions/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({index:idx})}); const d = await r.json(); if (d.error) throw new Error(d.error); renderState(d.state, false); } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); } }
-async function clearAllQuestions() { if (!confirm('疑問リストを全消去しますか？')) return; setBusy(true, '消去中...'); try { const r = await fetch('/api/questions/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({clear_all:true})}); const d = await r.json(); if (d.error) throw new Error(d.error); renderState(d.state, false); } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); } }
-async function researchQuestion(idx) { setBusy(true, '調査中...'); try { const r = await fetch('/api/research/questions', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify((idx === null || idx === undefined) ? {} : {index:idx})}); const d = await r.json(); if (d.error) throw new Error(d.error); addMsg('sys', d.message); renderState(d.state, false); } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); } }
-
-function handleChatImageSelect(files) {
-  if (!files || !files.length) return;
-  const f = files[0];
-  const rd = new FileReader();
-  rd.onload = () => {
-    window.__pendingImageB64 = String(rd.result || '');
-    document.getElementById('imgPreviewName').textContent = `📷 ${f.name}`;
-    document.getElementById('imgPreviewBar').style.display = 'flex';
-  };
-  rd.readAsDataURL(f);
-}
-function clearAttachedImage() {
-  window.__pendingImageB64 = '';
-  const bar = document.getElementById('imgPreviewBar');
-  if (bar) bar.style.display = 'none';
-  const inp = document.getElementById('chatImgInput');
-  if (inp) inp.value = '';
-}
-inputEl.addEventListener('paste', e => {
-  const items = (e.clipboardData && e.clipboardData.items) || [];
-  for (let i = 0; i < items.length; i++) {
-    if (items[i].type && items[i].type.indexOf('image') === 0) {
-      const f = items[i].getAsFile();
-      if (f) handleChatImageSelect([f]);
-    }
-  }
-});
-function renderStagingModalBody(st) {
-  const body = document.getElementById('stagingModalBody');
-  const sub = document.getElementById('stagingModalSub');
-  if (!body) return;
-  const pendings = (st && st.pending_memories) || [];
-  const cl = (st && st.clarity_lightness) || {};
-  if (sub) sub.textContent = pendings.length > 0 ? (cl.grey_label || `未開封の仮置き(${pendings.length}件)`) : '机の端に未開封の仮置きはありません（整理済みです）';
-  body.innerHTML = '';
-  const undoCnt = Number((st && st.undo_pending_count) || 0);
-  if (undoCnt > 0) {
-    const ub = document.createElement('div');
-    ub.className = 'undo-banner';
-    const ut = document.createElement('span');
-    ut.textContent = `直前に仮置きメモ ${undoCnt} 件を流しました`;
-    const ubtn = document.createElement('button');
-    ubtn.type = 'button';
-    ubtn.className = 'sub';
-    ubtn.style.cssText = 'padding:4px 10px;font-size:11.5px;';
-    ubtn.textContent = '↩ 元に戻す';
-    ubtn.onclick = () => undoRejectedPending(null);
-    ub.appendChild(ut);
-    ub.appendChild(ubtn);
-    body.appendChild(ub);
-  }
-  if (pendings.length === 0) {
-    const em = document.createElement('div');
-    em.style.cssText = 'color:#8b97ad;text-align:center;padding:24px 8px;font-size:13px;';
-    em.textContent = 'いま机の端に仮置きメモはありません。';
-    body.appendChild(em);
-    return;
-  }
-  pendings.forEach((p, idx) => {
-    const da = p.dream_audit;
-    const hasWarn = da && da.status && da.status !== 'seated_ok';
-    const card = document.createElement('div');
-    card.className = 'stg-card' + (hasWarn ? ' warn' : '');
-
-    const titleEl = document.createElement('div');
-    titleEl.className = 'stg-claim';
-    titleEl.textContent = `${idx + 1}. ${p.claim || p.text || ''}`;
-    card.appendChild(titleEl);
-
-    if (da && da.label) {
-      const aud = document.createElement('div');
-      aud.className = 'stg-audit' + (hasWarn ? '' : ' ok');
-      aud.textContent = `🌙 夢の検算（${da.label}）: ${da.note || ''}`;
-      card.appendChild(aud);
-    }
-
-    const edRow = document.createElement('div');
-    edRow.style.cssText = 'display:flex;gap:6px;width:100%;';
-    const cdIn = document.createElement('input');
-    cdIn.type = 'text';
-    cdIn.value = p.condition || '';
-    cdIn.placeholder = '成立条件・出典メモ';
-    cdIn.style.cssText = 'flex:1;font-size:12px;padding:5px 8px;';
-    const svBtn = document.createElement('button');
-    svBtn.type = 'button';
-    svBtn.className = 'mini-clear';
-    svBtn.textContent = '条件保存';
-    svBtn.onclick = () => savePendingInline(p.id, p.claim || p.text || '', cdIn.value);
-    edRow.appendChild(cdIn);
-    edRow.appendChild(svBtn);
-    card.appendChild(edRow);
-
-    const act = document.createElement('div');
-    act.className = 'stg-actions';
-    const okBtn = document.createElement('button');
-    okBtn.type = 'button';
-    okBtn.className = 'calm';
-    okBtn.style.cssText = 'padding:5px 12px;font-size:12px;';
-    okBtn.textContent = '✓ 確定して残す';
-    okBtn.onclick = () => approvePending(p.id);
-    const ngBtn = document.createElement('button');
-    ngBtn.type = 'button';
-    ngBtn.className = 'mini-del';
-    ngBtn.style.cssText = 'padding:5px 11px;font-size:12px;';
-    ngBtn.textContent = '× 流す';
-    ngBtn.onclick = () => rejectPending(p.id);
-    act.appendChild(okBtn);
-    act.appendChild(ngBtn);
-    card.appendChild(act);
-    body.appendChild(card);
-  });
-}
-function openStagingModal() {
-  if (LAST_STATE) renderStagingModalBody(LAST_STATE);
-  const m = document.getElementById('stagingModal');
-  if (m) m.classList.add('open');
-}
-function closeStagingModal() {
-  const m = document.getElementById('stagingModal');
-  if (m) m.classList.remove('open');
-}
-function askAiAboutStaging() {
-  closeStagingModal();
-  inputEl.value = '机の端の未開封の仮置き、何が書いてあるか一緒に確認しよう。';
-  inputEl.focus();
-}
-function addStagingActionCard(act) {
-  if (!act || !act.kind) return;
-  const wrap = document.createElement('div');
-  wrap.className = 'inline-act-wrap';
-  const card = document.createElement('div');
-  card.className = 'inline-act-card';
-
-  const hdr = document.createElement('div');
-  hdr.className = 'inline-act-meta';
-  hdr.textContent = act.summary || '机の端の仮置きメモ';
-  card.appendChild(hdr);
-
-  if (act.items && act.items.length > 0) {
-    const listBox = document.createElement('div');
-    listBox.style.cssText = 'font-size:11.5px;color:#cbd5e1;line-height:1.45;';
-    listBox.textContent = act.items.map(it => `${it.num}. ${it.title}`).join(' / ');
-    card.appendChild(listBox);
-  }
-
-  const row = document.createElement('div');
-  row.className = 'inline-act-row';
-
-  if (act.kind === 'inspect') {
-    const openBtn = document.createElement('button');
-    openBtn.type = 'button';
-    openBtn.className = 'sub';
-    openBtn.style.cssText = 'padding:5px 11px;font-size:11.5px;';
-    openBtn.textContent = act.primary_label || '📝 仮置き一覧を開く';
-    openBtn.onclick = () => openStagingModal();
-    row.appendChild(openBtn);
-  } else {
-    const priBtn = document.createElement('button');
-    priBtn.type = 'button';
-    const isApprove = (act.kind === 'approve_all' || act.kind === 'approve_items');
-    priBtn.className = isApprove ? 'calm' : 'mini-del';
-    priBtn.style.cssText = 'padding:5px 12px;font-size:12px;';
-    priBtn.textContent = act.primary_label || (isApprove ? '✓ 確定して残す' : '× 流す');
-    priBtn.onclick = () => execInlineStagingAction(act, card);
-    row.appendChild(priBtn);
-
-    const pickBtn = document.createElement('button');
-    pickBtn.type = 'button';
-    pickBtn.className = 'sub';
-    pickBtn.style.cssText = 'padding:5px 10px;font-size:11.5px;';
-    pickBtn.textContent = '📝 個別に選ぶ';
-    pickBtn.onclick = () => openStagingModal();
-    row.appendChild(pickBtn);
-  }
-
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'mini-clear';
-  closeBtn.style.cssText = 'padding:4px 8px;font-size:11px;margin-left:auto;';
-  closeBtn.textContent = '閉じる';
-  closeBtn.onclick = () => wrap.remove();
-  row.appendChild(closeBtn);
-
-  card.appendChild(row);
-  wrap.appendChild(card);
-  logEl.appendChild(wrap);
-  logEl.scrollTop = logEl.scrollHeight;
-}
-
-async function execInlineStagingAction(act, cardEl) {
-  setBusy(true, '仮置きメモを整理中...');
-  try {
-    let url = '/api/memory/pending/reject';
-    let body = {};
-    if (act.kind === 'reject_all') {
-      url = '/api/memory/pending/reject';
-      body = {clear_all: true};
-    } else if (act.kind === 'reject_items') {
-      url = '/api/memory/pending/reject';
-      body = {ids: act.ids || []};
-    } else if (act.kind === 'approve_all') {
-      url = '/api/memory/pending/approve';
-      body = {approve_all: true};
-    } else if (act.kind === 'approve_items') {
-      url = '/api/memory/pending/approve';
-      body = {ids: act.ids || []};
-    }
-    const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if (d.error) throw new Error(d.error);
-    renderState(d.state, false);
-    if (cardEl) {
-      cardEl.className = 'inline-act-card done';
-      cardEl.innerHTML = '';
-      const row = document.createElement('div');
-      row.className = 'inline-act-row';
-      const msgSp = document.createElement('span');
-      msgSp.textContent = '✓ ' + (d.message || '完了しました');
-      row.appendChild(msgSp);
-      if (d.can_undo) {
-        const uBtn = document.createElement('button');
-        uBtn.type = 'button';
-        uBtn.className = 'sub';
-        uBtn.style.cssText = 'padding:4px 10px;font-size:11.5px;margin-left:auto;';
-        uBtn.textContent = '↩ 元に戻す';
-        uBtn.onclick = () => undoRejectedPending(cardEl);
-        row.appendChild(uBtn);
-      }
-      cardEl.appendChild(row);
-    }
-  } catch (e) {
-    addMsg('sys', 'エラー: ' + e.message);
-  } finally {
-    setBusy(false, '待機中');
-  }
-}
-
-function addConflictActionCard(act) {
-  if (!act || act.kind !== 'memory_conflict') return;
-  const wrap = document.createElement('div');
-  wrap.className = 'inline-act-wrap';
-  const card = document.createElement('div');
-  card.className = 'inline-act-card';
-
-  const hdr = document.createElement('div');
-  hdr.className = 'inline-act-meta';
-  hdr.textContent = `🔒 ${act.summary || '大切な記憶の食い違い確認'}`;
-  card.appendChild(hdr);
-
-  const pairBox = document.createElement('div');
-  pairBox.style.cssText = 'font-size:11.5px;color:#cbd5e1;line-height:1.5;display:flex;flex-direction:column;gap:3px;';
-  const oldRow = document.createElement('div');
-  oldRow.textContent = `・[${act.old_date}] ${act.old_text}`;
-  const newRow = document.createElement('div');
-  newRow.textContent = `・[${act.new_date}] ${act.new_text}`;
-  pairBox.appendChild(oldRow);
-  pairBox.appendChild(newRow);
-  card.appendChild(pairBox);
-
-  const noteIn = document.createElement('input');
-  noteIn.type = 'text';
-  noteIn.value = act.suggested_note || '';
-  noteIn.placeholder = '補足・解答メモ（任意：このまま記憶へ残せます）';
-  noteIn.style.cssText = 'width:100%;font-size:11.5px;padding:5px 8px;';
-  card.appendChild(noteIn);
-
-  const row = document.createElement('div');
-  row.className = 'inline-act-row';
-
-  const mkBtn = (label, decision, cls) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = cls;
-    b.style.cssText = 'padding:5px 10px;font-size:11.5px;';
-    b.textContent = label;
-    b.onclick = () => execConflictResolution(act, decision, noteIn.value, card);
-    return b;
-  };
-  row.appendChild(mkBtn('✓ 新しい方で更新（旧版は履歴へ）', 'supersede_old', act.recommended === 'supersede_old' ? 'calm' : 'sub'));
-  row.appendChild(mkBtn('✓ 別物として両方残す', 'keep_both', act.recommended === 'keep_both' ? 'calm' : 'sub'));
-  row.appendChild(mkBtn('✓ 古い方を残す', 'keep_old', act.recommended === 'keep_old' ? 'calm' : 'sub'));
-
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'mini-clear';
-  closeBtn.style.cssText = 'padding:4px 8px;font-size:11px;margin-left:auto;';
-  closeBtn.textContent = '保留';
-  closeBtn.onclick = () => wrap.remove();
-  row.appendChild(closeBtn);
-
-  card.appendChild(row);
-  wrap.appendChild(card);
-  logEl.appendChild(wrap);
-  logEl.scrollTop = logEl.scrollHeight;
-}
-
-async function execConflictResolution(act, decision, userNote, cardEl) {
-  setBusy(true, '確認結果を記憶へ反映中...');
-  try {
-    const r = await fetch('/api/memory/conflict/resolve', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        old_id: act.old_id,
-        new_id: act.new_id,
-        decision,
-        user_note: (userNote || '').trim(),
-        user_confirmed: true
-      })
-    });
-    const d = await r.json();
-    if (d.error) throw new Error(d.error);
-    renderState(d.state, false);
-    if (cardEl) {
-      cardEl.className = 'inline-act-card done';
-      cardEl.innerHTML = `<div class="inline-act-row"><span>✓ ${d.message || '確定しました'}</span></div>`;
-    }
-  } catch (e) {
-    addMsg('sys', 'エラー: ' + e.message);
-  } finally {
-    setBusy(false, '待機中');
-  }
-}
-
-async function undoRejectedPending(cardEl) {
-  setBusy(true, '仮置きメモを復元中...');
-  try {
-    const r = await fetch('/api/memory/pending/undo', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
-    const d = await r.json();
-    if (d.error) throw new Error(d.error);
-    renderState(d.state, false);
-    if (cardEl) {
-      cardEl.innerHTML = `<div class="inline-act-row"><span>↩ ${d.message || '元に戻しました'}</span></div>`;
-    } else {
-      addMsg('sys', '↩ ' + (d.message || '元に戻しました'));
-    }
-  } catch (e) {
-    addMsg('sys', 'エラー: ' + e.message);
-  } finally {
-    setBusy(false, '待機中');
-  }
-}
-
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeStagingModal(); });
-inputEl.addEventListener('keydown', e => { if (e.ctrlKey && e.key === 'Enter') sendChat(); });
-init();
-</script>
-</body>
-</html>"""
 
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, obj, code=200):
@@ -6498,24 +4531,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(delete_document(doc_id=body.get("doc_id"), clear_all=bool(body.get("clear_all", False))))
         elif self.path == "/api/anchor/toggle":
             self.send_json(toggle_pinned_anchor(body.get("text", "")))
-        elif self.path == "/api/memory/pending/approve":
-            self.send_json(approve_pending_memory(
-                pend_id=body.get("id"),
-                index=body.get("index"),
-                pend_ids=body.get("ids"),
-                approve_all=bool(body.get("approve_all", False)),
-            ))
-        elif self.path == "/api/memory/pending/reject":
-            self.send_json(reject_pending_memory(
-                pend_id=body.get("id"),
-                index=body.get("index"),
-                clear_all=bool(body.get("clear_all", False)),
-                pend_ids=body.get("ids"),
-            ))
-        elif self.path == "/api/memory/pending/undo":
-            self.send_json(undo_last_rejected_pending())
-        elif self.path == "/api/memory/pending/edit":
-            self.send_json(edit_pending_memory(pend_id=body.get("id"), index=body.get("index"), text=body.get("text"), claim=body.get("claim"), condition=body.get("condition"), scope=body.get("scope"), domain=body.get("domain")))
         elif self.path == "/api/genesis/complete":
             _an = str(body.get("ai_name", "")).strip()[:24]
             _uc = str(body.get("user_call", "")).strip()[:20]
@@ -6559,34 +4574,7 @@ class Handler(BaseHTTPRequestHandler):
             if _en:
                 STATE["seen_chunk_turns"] = {}
             save_state(STATE)
-            self.send_json({"ok": True, "message": f"消える付箋レーンを {'ON（一時資料・しおりを履歴から蒸発）' if _en else 'OFF（Engine35向けKV優先）'} に切り替えました", "state": get_ui_state_payload(STATE)})
-        elif self.path == "/api/speech_style/set":
-            ring0.ensure_speech_and_self_name_state(STATE)
-            save_state(STATE)
-            self.send_json({"ok": True, "deprecated": True, "message": "口調基準は廃止されました（会話の自然な流れに委ねます）", "state": get_ui_state_payload(STATE)})
-        elif self.path == "/api/floor/set":
-            _req_lf = body.get("love_form", body.get("floor"))
-            ring0.set_affection_mode(STATE, floor=_req_lf)
-            if not STATE.get("history"):
-                STATE["session_prefix_l0_l1"] = []
-            save_state(STATE)
-            _tri = ring0.compute_affection_triad(STATE)
-            self.send_json({
-                "ok": True,
-                "message": f"赤い床の輪郭を「{_tri['floor_ui_label']}」へ更新しました（次回L0から反映）",
-                "state": get_ui_state_payload(STATE),
-            })
-        elif self.path == "/api/affection/set":
-            _aff_set = ring0.set_affection_mode(STATE, mode=body.get("mode"), floor=body.get("floor"), love_form=body.get("love_form"))
-            if body.get("mode") is not None:
-                _aff_set["manual_override_once"] = True
-            save_state(STATE)
-            _tri = ring0.compute_affection_triad(STATE)
-            self.send_json({
-                "ok": True,
-                "message": f"思考軸を「{_tri['ui_label']}（{_tri['mood_expr']}）」へ切り替えました（赤い床「{_tri['love_form']}」不変・2極差分エッジ適用）",
-                "state": get_ui_state_payload(STATE),
-            })
+            self.send_json({"ok": True, "message": f"消える付箋レーンを {'ON（一時資料・しおりを履歴から蒸発）' if _en else 'OFF（既定・KV優先）'} に切り替えました", "state": get_ui_state_payload(STATE)})
         elif self.path == "/api/memory/conflict/resolve":
             self.send_json(resolve_memory_conflict(old_id=body.get("old_id"), new_id=body.get("new_id"), decision=body.get("decision"), user_note=body.get("user_note", ""), user_confirmed=bool(body.get("user_confirmed", False))))
         elif self.path == "/api/memory/delete":
@@ -6611,7 +4599,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     be = detect_pdf_backend() or "未導入（pip install pypdf で有効化）"
     _sanc_lbl = f"聖域2枠分離(chat=slot{LLAMA_CHAT_SLOT}/bg=slot{LLAMA_BG_SLOT})" if (SANCTUARY_ACTIVE and ENGINE_BACKEND == "llama_cpp") else ("聖域2レーン並列" if SANCTUARY_ACTIVE else "単一枠直列")
-    print(f"半感情AI 制御層（Ver.10.6 心理オノマトペ3軸 × u0配置KV95% × 2極フィードバック）を起動しました: http://127.0.0.1:{APP_PORT}")
+    print(f"Subtractive Cognitive OS (Ver.10.9) を起動しました: http://127.0.0.1:{APP_PORT}")
     print(f"推論バックエンド: {ENGINE_BACKEND} ({LLAMA_URL}) / 並列:{ENGINE_PARALLEL_SLOTS} [{_sanc_lbl}] / CTX安全弁上限:{ENGINE_MAX_CTX}")
     print(f"PDF抽出エンジン: {be}")
     if MITSUME_EAR.available:
@@ -6621,10 +4609,9 @@ if __name__ == "__main__":
         allow_reuse_address = True
     _httpd = _ReusableHTTPServer(("127.0.0.1", APP_PORT), Handler)
     def _open_startup_tabs():
-        import time as _t
         webbrowser.open(f"http://127.0.0.1:{APP_PORT}/")
         if os.environ.get("OPEN_DEV_TAB", "0").strip() == "1" and os.environ.get("ENABLE_DEV_CONSOLE", "1").strip() != "0":
-            _t.sleep(0.4)
+            time.sleep(0.4)
             webbrowser.open(f"http://127.0.0.1:{APP_PORT}/dev")
     threading.Timer(0.4, _open_startup_tabs).start()
     _httpd.serve_forever()

@@ -5,8 +5,6 @@ cd /d "%~dp0"
 
 rem ====================================================================
 rem  Subtractive Cognitive OS - One-Click Launcher (Windows)
-rem  - 既に 8080 で LLM サーバーが起動していればそのまま接続
-rem  - 未起動なら models\*.gguf または Hugging Face から Gemma 4 12B を自動取得
 rem ====================================================================
 
 if "%ENGINE_BACKEND%"=="" set "ENGINE_BACKEND=llama_cpp"
@@ -18,9 +16,9 @@ if "%LLAMA_CTX%"=="" set "LLAMA_CTX=16384"
 if "%LLAMA_NGL%"=="" set "LLAMA_NGL=99"
 if "%HF_MODEL%"=="" set "HF_MODEL=lmstudio-community/gemma-4-12B-it-QAT-GGUF:Q4_0"
 
-rem 1) Python 検出
 set "PY_CMD="
-where python >nul 2>&1 && set "PY_CMD=python"
+if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY_CMD=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+if "%PY_CMD%"=="" where python >nul 2>&1 && set "PY_CMD=python"
 if "%PY_CMD%"=="" (
     where py >nul 2>&1 && set "PY_CMD=py -3"
 )
@@ -33,14 +31,12 @@ if "%PY_CMD%"=="" (
 if not exist "kv_cache" mkdir "kv_cache"
 if not exist "memory" mkdir "memory"
 
-rem 2) 既に LLM サーバーが応答しているか確認
 %PY_CMD% -c "import sys,urllib.request; urllib.request.urlopen('%ENGINE_URL%/v1/models',timeout=2); sys.exit(0)" >nul 2>&1
 if not errorlevel 1 (
     echo [LLM] 既存のサーバーを検出しました: %ENGINE_URL%
     goto :START_CONTROLLER
 )
 
-rem 3) llama-server の場所を探索（同梱 engine\ 優先、次に PATH）
 set "LLAMA_BIN="
 if exist "engine\llama-server.exe" set "LLAMA_BIN=engine\llama-server.exe"
 if "%LLAMA_BIN%"=="" (
@@ -57,7 +53,6 @@ if "%LLAMA_BIN%"=="" (
     exit /b 1
 )
 
-rem 4) ローカル GGUF（models\*.gguf）があれば優先使用、無ければ HF から自動取得
 set "LOCAL_GGUF="
 for /f "delims=" %%F in ('dir /b /a-d "models\*.gguf" 2^>nul') do (
     if not defined LOCAL_GGUF set "LOCAL_GGUF=%CD%\models\%%F"

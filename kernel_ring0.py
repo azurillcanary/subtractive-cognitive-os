@@ -1,5 +1,5 @@
 """
-kernel_ring0.py — 半感情AI（減算認知OS）・Ring 0 認知ECCカーネル (Ver.10.6 心理オノマトペ3軸＋u0配置KV95%＋2極フィードバック版)
+kernel_ring0.py — 減算認知OS（Subtractive Cognitive OS）・Ring 0 認知ECCカーネル (Ver.10.9)
 
 設計憲法（Ring 0 / Ring 3 特権分離の3本線）:
   1. 見せない (Read遮断): 内部ロジック・閾値・重み・生数値・ファイルパスはLLM(Ring 3)へ露出しない。
@@ -1530,7 +1530,7 @@ def evaluate_unified_b1_pre(state, user_text, cur_mode="neutral", turn_no=0):
         phase = "phase_shift"
         tb += 0.04
 
-    # Ver.10.6 2極フィードバック: 発散ミスは冷却(-damp)、収束ループ/L0エコーは軽く持ち上げて谷から蹴り出す(+kick)
+    # 2極フィードバック: 発散ミスは冷却(-damp)、収束ループ/L0エコーは軽く持ち上げて谷から蹴り出す(+kick)
     if carried_damp > 0.0:
         tb -= carried_damp
         pb -= round(min(0.06, carried_damp * 0.35), 2)
@@ -1641,7 +1641,7 @@ def evaluate_unified_b1_pre(state, user_text, cur_mode="neutral", turn_no=0):
 
 def evaluate_unified_b1_post(state, reply_text, prev_ai_text="", had_saccade=False, drift_terms=None, l0_text=""):
     """
-    Ver.10.6 統合CPU-B1（発話後フェーズ・2極フィードバック）:
+    統合CPU-B1（発話後フェーズ・2極フィードバック）:
       - 発散ミス（未照合語・無条件断定）→ ブレーキ極性（次ターンtemp -0.10〜-0.16）
       - 収束ミス（28文字以上の短文堂々巡り・L0エコー）→ 脱出キック極性（temp +0.06 で確率の谷から蹴り出す）
     """
