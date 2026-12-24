@@ -350,6 +350,23 @@ HTML_PAGE = r"""<!doctype html>
     <!-- サブ：記憶・睡眠などの裏知識 -->
     <div id="tab-memory" class="tab-pane">
       <div class="card">
+        <h3><span>🧭 ユーザー記憶（自己3世代・最新参照）</span><span class="badge dyn" id="umBadge">0/3世代</span></h3>
+        <div class="doc-form" style="margin-bottom:8px;">
+          <div style="display:flex;gap:6px;">
+            <input id="umAiName" type="text" placeholder="自分の名前" style="flex:1;">
+            <input id="umUserCall" type="text" placeholder="相手の呼び方" style="flex:1;">
+          </div>
+          <input id="umFloor" type="text" placeholder="ありたい自分（床）例: のびのび温かい愛護の赤い床">
+          <input id="umDistance" type="text" placeholder="相手との立ち位置（距離）例: 赤い色の温かくさっぱりとした距離（ほどよい間合い）">
+          <div class="btns">
+            <button type="button" class="calm" onclick="saveUserMemory('shift')">✨ 新世代として刻む</button>
+            <button type="button" class="sub" onclick="saveUserMemory('edit')">✏️ 最新世代を修正</button>
+          </div>
+        </div>
+        <ul class="list" id="umGenList"></ul>
+      </div>
+
+      <div class="card">
         <h3><span>引き継いでいる長期記憶</span><button type="button" class="mini-clear" onclick="clearAllMemory()">全消去</button></h3>
         <ul class="list" id="memList"></ul>
       </div>
@@ -436,6 +453,7 @@ function renderState(st, rebuildLog=false) {
   document.getElementById('kvRateBadge').textContent = `キャッシュ再利用: ${kvPct}`;
   const cl = st.clarity_lightness || {};
   const fb = document.getElementById('fogBadge');
+  if (fb) fb.textContent = `視界: ${cl.fog_label || '-'}`;
 
   const docs = st.docs || [];
   document.getElementById('chunkBadge').textContent = `${docs.length}件 (${st.doc_chunk_total || 0}枠)`;
@@ -460,11 +478,51 @@ function renderState(st, rebuildLog=false) {
       selectGenesisLoveForm(gen.love_form || loveForm || '愛着');
     }
   }
+  const um = st.user_memory || {active: [], archive: []};
+  const umAct = um.active || [];
+  const umLatest = umAct.length ? umAct[umAct.length - 1] : null;
+  const umBadge = document.getElementById('umBadge');
+  if (umBadge) {
+    const archN = (um.archive || []).length;
+    umBadge.textContent = `${umAct.length}/3世代` + (archN ? ` (過去${archN})` : '');
+  }
+  if (umLatest) {
+    const _setIfIdle = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && document.activeElement !== el) el.value = val || '';
+    };
+    _setIfIdle('umAiName', umLatest.ai_name);
+    _setIfIdle('umUserCall', umLatest.user_call);
+    _setIfIdle('umFloor', umLatest.floor);
+    _setIfIdle('umDistance', umLatest.distance);
+  }
+  const umList = document.getElementById('umGenList');
+  if (umList) {
+    umList.innerHTML = '';
+    if (!umAct.length) {
+      umList.innerHTML = '<li style="color:#8b97ad;">まだ刻まれていません。上の欄から名前・床・立ち位置を保存できます。</li>';
+    } else {
+      umAct.slice().reverse().forEach((g, idx) => {
+        const li = document.createElement('li'); li.className = 'del-row';
+        const sp = document.createElement('span'); sp.className = 'del-txt';
+        const tag = idx === 0 ? `★最新 第${g.gen}世代` : `${idx}代前 (第${g.gen}世代)`;
+        sp.textContent = `${tag}｜名:${g.ai_name || '-'} / 呼:${g.user_call || '-'}\n床: ${g.floor || '(未設定)'}\n立ち位置: ${g.distance || '(未設定)'}`;
+        sp.style.whiteSpace = 'pre-wrap';
+        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'mini-del'; btn.textContent = '×';
+        btn.onclick = () => deleteUserMemoryGen(g.gen);
+        li.appendChild(sp); li.appendChild(btn); umList.appendChild(li);
+      });
+    }
+  }
   const gSum = document.getElementById('genesisSummary');
   if (gSum) {
-    gSum.textContent = gen.completed
-      ? `AIの名前【${gen.ai_name || '未設定'}】 ／ 呼ばれ方【${gen.user_call || '未設定'}】 ／ 赤い床【${lovePersona}】`
-      : 'チャット欄下の「自己紹介」から名前・呼ばれ方・赤い床（愛着/愛護）を設定してください。';
+    if (umLatest) {
+      gSum.textContent = `名前【${umLatest.ai_name || '未設定'}】／呼ばれ方【${umLatest.user_call || '未設定'}】\n床: ${umLatest.floor || lovePersona}\n立ち位置: ${umLatest.distance || '未設定（記憶・知識タブで設定可）'}`;
+    } else {
+      gSum.textContent = gen.completed
+        ? `AIの名前【${gen.ai_name || '未設定'}】 ／ 呼ばれ方【${gen.user_call || '未設定'}】 ／ 赤い床【${lovePersona}】`
+        : 'チャット欄下の「自己紹介」から名前・呼ばれ方・赤い床（愛着/愛護）を設定してください。';
+    }
   }
 
   const anchors = st.pinned_anchors || [];
@@ -859,6 +917,33 @@ async function execConflictResolution(act, decision, userNote, cardEl) {
 }
 
 
+async function saveUserMemory(mode) {
+  const ai_name = (document.getElementById('umAiName').value || '').trim();
+  const user_call = (document.getElementById('umUserCall').value || '').trim();
+  const floor = (document.getElementById('umFloor').value || '').trim();
+  const distance = (document.getElementById('umDistance').value || '').trim();
+  setBusy(true, 'ユーザー記憶を保存中...');
+  try {
+    const r = await fetch('/api/user_memory/save', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ai_name, user_call, floor, distance, mode})
+    });
+    const d = await r.json(); if (d.error) throw new Error(d.error);
+    addMsg('sys', d.message); renderState(d.state, false);
+  } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); }
+}
+async function deleteUserMemoryGen(genNo) {
+  if (!confirm(`ユーザー記憶の第${genNo}世代を削除しますか？`)) return;
+  setBusy(true, '削除中...');
+  try {
+    const r = await fetch('/api/user_memory/delete', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({gen: genNo})
+    });
+    const d = await r.json(); if (d.error) throw new Error(d.error);
+    renderState(d.state, false);
+  } catch (e) { addMsg('sys', 'エラー: ' + e.message); } finally { setBusy(false, '待機中'); }
+}
 inputEl.addEventListener('keydown', e => { if (e.ctrlKey && e.key === 'Enter') sendChat(); });
 init();
 </script>

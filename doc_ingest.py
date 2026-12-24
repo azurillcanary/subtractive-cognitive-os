@@ -173,9 +173,13 @@ def _looks_like_code_line(line):
     if re.match(r"^\d{1,3}\s+(?:[a-z_#\.‘’'\"\[\{\(]|end\s+(?:if|for|while)|for\s+|if\s+|return\s+|pip\s+|import\s+|from\s+)", s):
         return True
     # コンマ・ピリオド・省略記号始まりや、アンダースコア入り識別子を含むコード断片
-    if s.startswith((",", "‘", "'", '"', "{", "}", "[", "]", "#")) or re.match(r"^\.\s*\.\s*\.", s):
+    if s.startswith((",", "‘", "'", '"', "{", "}", "]")) or re.match(r"^\.\s*\.\s*\.", s):
         return True
-    if "_" in s and len(s) < 60:
+    if s.startswith("#") and not re.match(r"^#{1,4}\s+\S+", s):
+        return True
+    if s.startswith("[") and not (re.match(r"^\[[^\]'\",=]{1,24}\]\s*$", s) and re.search(r"[ぁ-んァ-ヶ一-龥A-Za-z]", s)):
+        return True
+    if "_" in s and len(s) < 60 and not re.search(r"[ぁ-んァ-ヶ一-龥]", s):
         return True
     if any(tok in s for tok in ("+=", "==", "!=", "->")):
         return True
@@ -482,7 +486,7 @@ def chunk_document_with_headings(title, raw_text, doc_id=None, skip_references=T
 
         # コードブロック内にいる場合：明確なセクション見出しが来たら最優先で抜ける
         if in_code_listing:
-            if _is_heading_line(stripped, prev_blank=True, prev_ended_sentence=True, next_non_empty=next_non_empty):
+            if (not n_stripped.startswith("#")) and _is_heading_line(stripped, prev_blank=True, prev_ended_sentence=True, next_non_empty=next_non_empty):
                 flush_para()
                 in_code_listing = False
             elif _looks_like_code_line(stripped) or re.match(r"^\d{1,3}\b", n_stripped):

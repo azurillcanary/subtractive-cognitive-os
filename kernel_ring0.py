@@ -32,6 +32,7 @@ from datetime import datetime
 VALID_STATUSES = ("staging", "quarantined", "promoted", "superseded", "expired", "purged")
 VALID_WEIGHTS = ("light", "mid", "heavy", "unknown")
 VALID_POSTURES = ("floating", "seated")
+DREAM_AUDIT_OK_STATUSES = frozenset({"", "ok", "seated_ok"})
 
 # 物理軸②（資料外飛び出し・ドリフト強度）
 DEFAULT_DRIFT_HOME = 0.0
@@ -629,10 +630,6 @@ def compute_memory_seat_strength(record):
     return (is_core, w_rank, recalls, created)
 
 
-# 後方互換エイリアス
-compute_ring_seat_strength = compute_memory_seat_strength
-
-
 def can_delete_memory_record(record, user_confirmed=False):
     if not isinstance(record, dict):
         return True, "non_dict"
@@ -668,42 +665,6 @@ def describe_grey_staging_layer(count):
         "ui_label": lbl,
         "edge_stamp": f"[仮置き同期: 机の端に{lbl}がある]",
     }
-
-
-def compute_staging_sig(pending_memories):
-    """仮置き棚の現在状態シグネチャ（増減・全消し・確定・Undo・条件編集の差分検知用）"""
-    parts = []
-    for p in (pending_memories or []):
-        if not isinstance(p, dict):
-            continue
-        if p.get("posture", "floating") == "floating" or p.get("weight", "unknown") == "unknown":
-            pid = str(p.get("id") or "")
-            cl = str(p.get("claim") or p.get("text") or "")[:36]
-            cd = str(p.get("condition") or "")[:24]
-            parts.append(f"{pid}:{cl}:{cd}")
-    return "|".join(parts)
-
-
-def build_staging_sync_line(pending_memories, event_note=""):
-    """L1無改ざん（KV維持）のまま、仮置きの増減・全消し・確定・Undoを1行で同期するエッジタグ"""
-    unplaced = [
-        p for p in (pending_memories or [])
-        if isinstance(p, dict) and (p.get("posture", "floating") == "floating" or p.get("weight", "unknown") == "unknown")
-    ]
-    n = len(unplaced)
-    ev = str(event_note or "").strip()
-    if n == 0:
-        head = ev or "机の端の未開封の仮置きを整理済み"
-        return f"[仮置き同期: {head}（現在0件・机の端は空）]"
-    previews = []
-    for idx1, p in enumerate(unplaced[:4], 1):
-        cl = re.sub(r"\s+", " ", str(p.get("claim") or p.get("text") or "")).strip()
-        if len(cl) > 26:
-            cl = cl[:25] + "…"
-        previews.append(f"{idx1}. {cl}")
-    more = f" 他{n - 4}件" if n > 4 else ""
-    head = ev or "机の端の未開封の仮置きを更新"
-    return f"[仮置き同期: {head}（現在{n}件: {' / '.join(previews)}{more}）]"
 
 
 # まばたきサッカード（Post-Reply Saccade・ツール呼出ゼロの能動的な読み）
@@ -755,10 +716,6 @@ def format_l1_memory_line(record, include_date=True):
     return f"{prefix}{clean}"
 
 
-# 後方互換エイリアス
-format_l1_parallax_line = format_l1_memory_line
-
-
 def format_l1_staging_line(record):
     """L1仮置き棚用の1行整形（本体＋夢検算の引っかかりのみ）"""
     if not isinstance(record, dict):
@@ -769,155 +726,11 @@ def format_l1_staging_line(record):
         return ""
     body = txt if txt.startswith("・") else f"・{txt}"
     da = record.get("dream_audit")
-    if isinstance(da, dict) and da.get("status") not in ("", "seated_ok"):
+    if isinstance(da, dict) and str(da.get("status") or "").strip() not in DREAM_AUDIT_OK_STATUSES:
         lbl = str(da.get("label") or "").strip()
         if lbl:
             return f"{body}[検算注意:{lbl}]"
     return body
-
-
-_STG_CTX_RE = re.compile(
-    r"(?:未開封|仮置き|仮メモ|仮記憶|灰色の(?:仮置き)?層|机の端|未配置|記憶候補|メモ確認|残す|流す|捨てて|捨てちゃ|全破棄|中身確認)"
-)
-_STG_REJECT_ALL_RE = re.compile(
-    r"(?:(?:全部|すべて|全て|みんな|まとめて).{0,8}(?:捨て|流し|消し|破棄|片付|いらな|不要|サヨナラ|処分)"
-    r"|全(?:消去|破棄|削除)|全部(?:ゴミ|なし|ナシ))"
-)
-_STG_APPROVE_ALL_RE = re.compile(
-    r"(?:(?:全部|すべて|全て|みんな|まとめて).{0,8}(?:残し|残そ|確定|保存|昇格|採用|覚え|記憶に入れ))"
-)
-_STG_REJECT_WORD_RE = re.compile(r"(?:捨て|流し|消し|破棄|いらな|不要|外し|処分|消そ)")
-_STG_APPROVE_WORD_RE = re.compile(r"(?:残し|残そ|確定|保存|昇格|採用|記憶に入れ|覚え)")
-_STG_CONFIRM_RE = re.compile(
-    r"(?:中身確認した|確認したから大丈夫|確認済み|それで(?:お願い|いい|OK|オッケー)|じゃあ(?:それで|捨て|流し|お願い)|うん[、,。]?\s*(?:お願い|捨て|流し|大丈夫))"
-)
-_STG_INSPECT_RE = re.compile(
-    r"(?:何が書いてある|中身.{0,6}(?:確認|見せ|教え|開)|(?:未開封|仮置き|仮メモ|灰色の|机の端).{0,10}(?:確認|見せ|教え|開|一覧))"
-)
-_STG_CIRCLED_MAP = {"①": 1, "②": 2, "③": 3, "④": 4, "⑤": 5, "⑥": 6, "⑦": 7, "⑧": 8, "⑨": 9}
-
-
-def _extract_staging_item_indices(text, max_n):
-    nt = norm_nfkc(text)
-    nums = []
-    for ch, val in _STG_CIRCLED_MAP.items():
-        if ch in nt and 1 <= val <= max_n and val not in nums:
-            nums.append(val)
-    for m in re.finditer(r"(?:#|No\.?\s*)?(\d+)\s*(?:番目?|つ目|件目)?", nt, re.IGNORECASE):
-        raw_tok = m.group(0)
-        if raw_tok.isdigit():
-            continue
-        val = int(m.group(1))
-        if 1 <= val <= max_n and val not in nums:
-            nums.append(val)
-    return nums
-
-
-def detect_staging_action_intent(user_text, reply_text="", pending_memories=None, recent_history=None):
-    """会話内1タップ仮置き実行カード検知（Ring 0 純粋CPU・Writeゼロ）"""
-    pendings = [p for p in (pending_memories or []) if isinstance(p, dict)]
-    n = len(pendings)
-    if n == 0:
-        return None
-
-    ut = norm_nfkc(user_text).strip()
-    rt = norm_nfkc(reply_text).strip()
-    hist_tail = " ".join(
-        norm_nfkc(str(h.get("display", h.get("content", ""))))[:180]
-        for h in (recent_history or [])[-4:]
-        if isinstance(h, dict)
-    )
-    in_ctx = bool(_STG_CTX_RE.search(ut) or _STG_CTX_RE.search(rt) or _STG_CTX_RE.search(hist_tail))
-    if not in_ctx:
-        return None
-
-    picked_nums = _extract_staging_item_indices(ut, n)
-    if picked_nums:
-        want_approve = bool(_STG_APPROVE_WORD_RE.search(ut))
-        want_reject = bool(_STG_REJECT_WORD_RE.search(ut))
-        if want_approve != want_reject:
-            items = []
-            for idx1 in picked_nums:
-                p = pendings[idx1 - 1]
-                claim = str(p.get("claim") or p.get("text") or "").strip()
-                items.append({
-                    "num": idx1,
-                    "id": p.get("id", ""),
-                    "title": (claim[:34] + "…") if len(claim) > 34 else claim,
-                })
-            num_lbl = "・".join(f"{it['num']}番" for it in items)
-            kind = "approve_items" if want_approve else "reject_items"
-            return {
-                "kind": kind,
-                "count": len(items),
-                "total_pending": n,
-                "ids": [it["id"] for it in items if it["id"]],
-                "items": items,
-                "primary_label": (f"✓ {num_lbl}を確定して残す" if want_approve else f"× {num_lbl}を流す"),
-                "summary": f"机の端の仮置き（全{n}件中 {num_lbl}）",
-            }
-
-    if _STG_REJECT_ALL_RE.search(ut) or (
-        _STG_CONFIRM_RE.search(ut) and (_STG_REJECT_ALL_RE.search(rt) or _STG_REJECT_ALL_RE.search(hist_tail))
-    ):
-        return {
-            "kind": "reject_all",
-            "count": n,
-            "total_pending": n,
-            "ids": [p.get("id", "") for p in pendings if p.get("id")],
-            "items": [],
-            "primary_label": f"× 仮置き{n}件をすべて流す",
-            "summary": f"机の端の仮置きメモ（{n}件）",
-        }
-
-    if _STG_APPROVE_ALL_RE.search(ut) or (
-        _STG_CONFIRM_RE.search(ut) and (_STG_APPROVE_ALL_RE.search(rt) or _STG_APPROVE_ALL_RE.search(hist_tail))
-    ):
-        return {
-            "kind": "approve_all",
-            "count": n,
-            "total_pending": n,
-            "ids": [p.get("id", "") for p in pendings if p.get("id")],
-            "items": [],
-            "primary_label": f"✓ 仮置き{n}件を確定して残す",
-            "summary": f"机の端の仮置きメモ（{n}件）",
-        }
-
-    if n == 1:
-        p0 = pendings[0]
-        if _STG_REJECT_WORD_RE.search(ut) and not _STG_APPROVE_WORD_RE.search(ut):
-            return {
-                "kind": "reject_all",
-                "count": 1,
-                "total_pending": 1,
-                "ids": [p0.get("id", "")],
-                "items": [],
-                "primary_label": "× 仮置き1件を流す",
-                "summary": "机の端の仮置きメモ（1件）",
-            }
-        if _STG_APPROVE_WORD_RE.search(ut) and not _STG_REJECT_WORD_RE.search(ut):
-            return {
-                "kind": "approve_all",
-                "count": 1,
-                "total_pending": 1,
-                "ids": [p0.get("id", "")],
-                "items": [],
-                "primary_label": "✓ 仮置き1件を確定して残す",
-                "summary": "机の端の仮置きメモ（1件）",
-            }
-
-    if _STG_INSPECT_RE.search(ut):
-        return {
-            "kind": "inspect",
-            "count": n,
-            "total_pending": n,
-            "ids": [],
-            "items": [],
-            "primary_label": f"📝 仮置き{n}件を一覧で開く",
-            "summary": f"机の端の仮置きメモ（{n}件）",
-        }
-
-    return None
 
 
 def trim_records_preserving_protected(records, max_items=300, hard_cap=None):
@@ -1028,17 +841,18 @@ def compute_morning_clarity_and_lightness(state, ltm_entries=None):
     }
 
 
-def transition_status(record, new_status, manual_approved=False, reason="", now_dt=None):
-    """厳密な状態マシン遷移（Write遮断: promoted昇格は手動✓承認必須）"""
+def transition_status(record, new_status, manual_approved=False, auto_promoted=False, reason="", now_dt=None):
+    """厳密な状態マシン遷移（promoted昇格は手動承認またはVer.10.9e自動海馬選別ルートのみ許可）"""
     if new_status not in VALID_STATUSES:
         raise ValueError(f"不正なステータス遷移先: {new_status}")
-    if new_status == "promoted" and not manual_approved:
-        raise PermissionError("Ring 0 Write遮断: 自動昇格は物理禁止です（手動✓承認が必須）")
+    # Ver.10.9e: manual_approved偽装を廃止し、自動海馬昇格はauto_promoted=Trueで監査上区別する
+    if new_status == "promoted" and not (manual_approved or auto_promoted):
+        raise PermissionError("Ring 0 Write遮断: 無許可の自動昇格は物理禁止です")
     ensure_common_fields(record)
     now = now_dt or datetime.now()
     prev = record["status"]
     record["status"] = new_status
-    if new_status == "promoted" and manual_approved:
+    if new_status == "promoted" and (manual_approved or auto_promoted):
         record["posture"] = "seated"
         if record.get("weight") == "unknown":
             record["weight"] = "mid"
@@ -1097,6 +911,9 @@ INTERNAL_LEAK_TERMS = (
     "内側の手触り", "内部状態", "内部指針", "一時焦点", "応答の構え", "いまの空気",
     "安全遮断境界", "赤い床", "青い知覚", "赤い推進",
     "すっと切磋", "ぐいっと掘り下げ", "くっきりと掘り下げ", "えいっと跳ぶ", "知覚の青い",
+    "ぽかぽか寄り添う", "のびのび見守る",
+    "しっくり結ぶ", "すぱっと切る", "くっきり分解", "ぱーっと跳ねる", "ぴったり着地", "くるっと跳躍",
+    "しっくり×すぱっと", "くっきり×ぱーっと", "ぴったり×くるっと",
     "のびのび赤く肩がほどける", "すーっと青く視界がひらける", "すぱっと青く視線が移る",
     "あっさり青く頭が澄みわたる", "さくさく赤く手が動く", "ぴしっと青く口が閉じる",
     "さっぱり青く記憶も資料も何もない",
@@ -1193,13 +1010,14 @@ _BULLET_PREFIX_RE = re.compile(r"^[ \t]*(?:[\-\*・•#>\[【]|\d+[\.\)）、])"
 _UNBULLETED_LABEL_RE = re.compile(
     r"^[ \t]*([^\s:：\-\*・•#>\[【\d][^\n:：]{0,11}?)\s*([:：])(?!//)\s*(.+)$"
 )
-_ASCII_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_\-]{0,11}$")
+# B1で1行目即切断するのはチャットテンプレート話者ロールのみ（Python:/Step1:/Note:等の技術ラベル誤爆を防止。一般話者分裂はB2ピンポンに委譲）
+_CHAT_ROLE_LABEL_RE = re.compile(r"^(?:User|Human|Assistant|System|Model|Interviewer)$", re.IGNORECASE)
 _JA_CHAR_RE = re.compile(r"[ぁ-んァ-ヶ一-龥]")
 _JA_KANA_RE = re.compile(r"[ぁ-んァ-ヶ]")
 _REPEAT_SEP_RE = re.compile(r"[\s#*＝=\-・•\|｜]+$")
 
 
-def detect_structural_collapse(text, mode="normal"):
+def detect_structural_collapse(text, mode="normal", streaming=False):
     """
     単語リストを使わず、生成テキストの構造崩壊（周期反復・疑似話者分裂）だけを検知する。
     戻り値: (cut_pos: int | None, reason: str)
@@ -1221,6 +1039,10 @@ def detect_structural_collapse(text, mode="normal"):
         s_strip = raw_ln.strip()
         if s_strip.startswith("```"):
             in_fence = not in_fence
+            offset += len(raw_ln)
+            continue
+        # streaming=True時は改行未到着の生成途中行で早とちり切断しない（改行確定行のみA1比較）
+        if streaming and not raw_ln.endswith(("\n", "\r")):
             offset += len(raw_ln)
             continue
         if not in_fence and len(s_strip) >= 8:
@@ -1245,6 +1067,8 @@ def detect_structural_collapse(text, mode="normal"):
         seen_gram = {}
         gram_cnt = {}
         start_scan = max(0, len(text) - 900)
+        # streaming=Trueかつ未改行末尾がある場合、確定行と書き途中行の共通接頭辞(c<3)での早とちり切断を保留する
+        tail_start = (text.rfind("\n") + 1) if (streaming and not text.endswith(("\n", "\r"))) else len(text)
         for i in range(start_scan, len(text) - W + 1):
             g = text[i : i + W]
             if len(re.sub(r"[\s#*＝=\-\.,。、・\|｜`]", "", g)) < 14:
@@ -1255,6 +1079,16 @@ def detect_structural_collapse(text, mode="normal"):
                 c = gram_cnt.get(g, 1) + 1
                 gram_cnt[g] = c
                 if gap <= 48 or c >= 3:
+                    if streaming and prev_i < tail_start <= i and c < 3:
+                        continue
+                    # 別行との2回目一致は、36文字未満の単なる主語・前提被り（その先が別内容）での誤切断を防ぐ
+                    if c < 3 and "\n" in text[prev_i:i]:
+                        m_len = W
+                        max_m = min(len(text) - i, i - prev_i)
+                        while m_len < max_m and text[prev_i + m_len] == text[i + m_len]:
+                            m_len += 1
+                        if m_len < 36:
+                            continue
                     # 2回目開始直前の区切り記号（#### / --- / 空白）ごと綺麗に落とす
                     prefix = text[:i]
                     cut_at = len(_REPEAT_SEP_RE.sub("", prefix))
@@ -1288,11 +1122,11 @@ def detect_structural_collapse(text, mode="normal"):
                     lbl = m_lbl.group(1).strip()
                     payload = m_lbl.group(3).strip()
 
-                    # B1: 異スクリプト話者漏洩（完結した日本語文の直後に ASCIIラベル: かな混じり文）
+                    # B1: 異スクリプト話者漏洩（技術解説ラベル誤爆を避けるためチャット制御ロールのみ1行目で即切断）
                     if (
                         last_nonempty_ended_sent
                         and has_ja_before
-                        and _ASCII_LABEL_RE.fullmatch(lbl)
+                        and _CHAT_ROLE_LABEL_RE.fullmatch(lbl)
                         and _JA_KANA_RE.search(payload)
                     ):
                         candidates.append((offset, "cross_script_turn_split"))
@@ -1509,9 +1343,11 @@ def evaluate_unified_b1_pre(state, user_text, cur_mode="neutral", turn_no=0):
 
     corr_hits = [name for name, rx in B1_CORRECTION_GROUPS.items() if rx.search(ut)]
     discrepancy_hit = bool(B1_DISCREPANCY_COOCCUR_RE.search(ut))
-    had_loop_stall = ("堂々巡り" in carried_reason) or ("L0エコー" in carried_reason)
+    # 冷却(carried_damp > 0)優先時は脱出キック側へ倒さない
+    had_loop_stall = (carried_damp <= 0.0) and (("堂々巡り" in carried_reason) or ("L0エコー" in carried_reason))
     has_conflict_base = "未照合語" in carried_reason
-    triggered = bool(corr_hits or discrepancy_hit or had_loop_stall or has_conflict_base)
+    user_corrected = bool(corr_hits or discrepancy_hit or has_conflict_base)
+    triggered = bool(user_corrected or had_loop_stall)
 
     tech_shift = (prev_mode == "warm" and (cur_mode == "tech" or bool(B1_TECH_SHIFT_RE.search(ut))))
     warm_shift = (prev_mode == "tech" and cur_mode == "warm")
@@ -1580,11 +1416,14 @@ def evaluate_unified_b1_pre(state, user_text, cur_mode="neutral", turn_no=0):
             tkey = best_match_k
             b1["last_topic_key"] = tkey
 
-    cur_strike = int(strikes.get(tkey, 0) or 0) + 1
-    strikes[tkey] = cur_strike
-    if len(strikes) > 24:
-        for old_k in list(strikes.keys())[:-24]:
-            strikes.pop(old_k, None)
+    if user_corrected:
+        cur_strike = int(strikes.get(tkey, 0) or 0) + 1
+        strikes[tkey] = cur_strike
+        if len(strikes) > 24:
+            for old_k in list(strikes.keys())[:-24]:
+                strikes.pop(old_k, None)
+    else:
+        cur_strike = int(strikes.get(tkey, 0) or 0)
 
     flags = list(corr_hits)
     if discrepancy_hit:
@@ -1609,8 +1448,9 @@ def evaluate_unified_b1_pre(state, user_text, cur_mode="neutral", turn_no=0):
 
     if cur_strike == 1:
         pin = "すぱっと青く視線が移る"
+        # 次ターン冒頭の減算(2->1)で1ターン持ち越させる
         b1["volatile_pin"] = pin
-        b1["volatile_pin_ttl"] = 1
+        b1["volatile_pin_ttl"] = 2
         return {
             "triggered": True,
             "topic_key": tkey,
@@ -1639,7 +1479,7 @@ def evaluate_unified_b1_pre(state, user_text, cur_mode="neutral", turn_no=0):
     }
 
 
-def evaluate_unified_b1_post(state, reply_text, prev_ai_text="", had_saccade=False, drift_terms=None, l0_text=""):
+def evaluate_unified_b1_post(state, reply_text, prev_ai_text="", had_saccade=False, drift_terms=None, l0_text="", turn_mode="neutral"):
     """
     統合CPU-B1（発話後フェーズ・2極フィードバック）:
       - 発散ミス（未照合語・無条件断定）→ ブレーキ極性（次ターンtemp -0.10〜-0.16）
@@ -1677,7 +1517,7 @@ def evaluate_unified_b1_post(state, reply_text, prev_ai_text="", had_saccade=Fal
     if l0_ov >= 0.55:
         conv_issues.append(f"L0エコー({int(l0_ov * 100)}%)")
 
-    if not had_saccade:
+    if (not had_saccade) and turn_mode != "warm":
         sents = [s.strip() for s in re.split(r"[。！？\n]+", cur_txt) if len(s.strip()) >= 12]
         overgen = [s for s in sents if B1_OVERGEN_RE.search(s) and not B1_COND_RE.search(s)]
         if overgen:
@@ -1776,6 +1616,7 @@ def detect_ask_loop_attractor(user_text, recent_history=None, had_saccade=False)
         }
 
     # 条件A: 短い疑問符終わり返答が2ターン連続したら3ターン目の確認ループを物理遮断
+    # 意図的に現行維持(80字以下): 180字+末尾疑問文へ広げると通常の並走雑談キャッチボールまで誤爆するため
     if len(ai_replies) >= 2 and _reply_is_question_only(last1) and _reply_is_question_only(ai_replies[-2]):
         return {
             "triggered": True,
@@ -1891,12 +1732,6 @@ def run_governor_sleep_reset(state):
     gov["last_events"] = ["睡眠リセット完了"]
     gov["last_summary"] = "睡眠リセット完了(巡航)"
     return "睡眠リセット: 疲労・飛出・B1状態をゼロ点へ初期化"
-
-
-# 後方互換エイリアス
-ensure_pid_state = ensure_governor_state
-reset_pid_runtime = reset_governor_runtime
-run_pid_sleep_anti_windup = run_governor_sleep_reset
 
 
 # ==============================================================================
@@ -2095,10 +1930,6 @@ LOVE_FLOOR_ALIASES = {
     "愛護": "愛護", "男性的": "愛護", "男性": "愛護", "masculine": "愛護", "male": "愛護", "m": "愛護",
 }
 
-# 後方互換エイリアス
-FLOOR_PROFILES = LOVE_FLOOR_PROFILES
-FLOOR_ALIASES = LOVE_FLOOR_ALIASES
-
 # 思考3軸エイリアス（旧6構え・旧3床名からも無事故マッピング）
 STANCE_MODE_ALIASES = {
     "base": "base", "基準": "base", "通常": "base", "normal": "base", "親愛": "base",
@@ -2119,9 +1950,7 @@ SELF_PICK_TAIL = (
     "探求(ズレの分解・原因検証・構造整理) / "
     "発想(枠を外した別案・跳躍)]"
 )
-DEFAULT_PARTNER_TEXTURE = "さっぱり澄んで、落ち着いた輪郭"
-BLACK_CONTOUR_RULE = "（※[自分: ...] や [相手: ...] に書かれた輪郭・質感の言葉をそのまま口に出すのは、会話が黒く濁る「黒い色」だよ）"
-DISTANCE_LENS_HINT = "（※言葉のテンポに合わせて間合いを保つ：軽口は軽やかに返し、思考のときは一歩引いて並走する）"
+BLACK_CONTOUR_RULE = "（※[自分: ...]・[相手: ...]・[今の質感: ...] に書かれた床・立ち位置・間合い・輪郭・色・温度・オノマトペの言葉をそのまま口に出したり、『温かい床の上で〜』『赤く動いて〜』のような情景・動作描写へ直訳したりするのは、会話が黒く濁る「黒い色」だよ。気配として心の中に留め、普通の自然な日本語だけで話してね）"
 
 STYLE_PROFILES = {
     "base": {
@@ -2224,7 +2053,7 @@ def ensure_affection_state(state):
     return aff
 
 
-def build_l0_mood_seed(state):
+def _build_l0_mood_seed_base(state):
     """Ver.10.9: 音韻3タイプ非重複の赤い床（ABAB反復・L0固定）× 基準2極をL0原点へ焼き込む"""
     aff = ensure_affection_state(state)
     lf = aff["love_form"]
@@ -2232,31 +2061,42 @@ def build_l0_mood_seed(state):
     base_edge = STYLE_PROFILES["base"]["stance_edge"]
     return f"[自分: {fl_phrase} / {base_edge}]"
 
+def build_l0_mood_seed(state):
+    """L0の質感シードへユーザー記憶最新の『ありたい自分（床）』と『相手との立ち位置』を優先反映する"""
+    base = _build_l0_mood_seed_base(state)
+    latest, _ = get_active_user_memory(state)
+    if not latest:
+        return base
+    custom_floor = str(latest.get("floor") or "").strip()
+    custom_dist = str(latest.get("distance") or "").strip()
+    out = base
+    if custom_floor:
+        for prof in LOVE_FLOOR_PROFILES.values():
+            ph = str(prof.get("phrase") or "")
+            if ph and ph in out:
+                out = out.replace(ph, custom_floor, 1)
+                break
+    if custom_dist:
+        if out.startswith("[自分:") and " / " in out:
+            head, rest = out.split(" / ", 1)
+            out = f"{head} / {custom_dist} / {rest}"
+        elif out.endswith("]"):
+            out = out[:-1] + f" / {custom_dist}]"
+    return out
+
 
 def build_ephemeral_lens_block(state, mode=None, switched=False):
     """
-    Ver.10.9 揮発レンズ（送信先頭のみ注入・履歴へ残さず蒸発）:
-      - 基準(base)   = 条件C: (切替時のみ自分エッジ) ＋ 相手質感 ＋ 距離感補助
-      - 探求(explore)= 条件B: 探求エッジ ＋ 相手質感（距離感補助を外す）
-      - 発想(ideate) = 条件A: 発想エッジのみ（相手側を外し純粋跳躍）
+    揮発レンズ（減算版・平常ターンは0文字でKV接頭辞と自然な会話を保護）:
+      - ありたい自分（床）と立ち位置はL0ユーザー記憶へ統一済みのため、毎ターンの[相手: ...]注入を停止
+      - スタンス切替ターン（switched=True）のみ [自分: {edge}] を1行注入する
     """
+    if not switched:
+        return ""
     aff = ensure_affection_state(state)
     m = _normalize_stance_key(mode or aff.get("mode"), default="base")
     prof = STYLE_PROFILES[m]
     edge = prof["stance_edge"]
-    layer = prof.get("lens_layer", "C")
-    partner_tex = str(aff.get("partner_texture") or DEFAULT_PARTNER_TEXTURE).strip()
-    if layer == "C":
-        parts = ([f"[自分: {edge}]"] if switched else [])
-        if partner_tex:
-            parts.append(f"[相手: {partner_tex}]")
-        parts.append(DISTANCE_LENS_HINT)
-        return "\n".join(parts)
-    if layer == "B":
-        parts = [f"[自分: {edge}]"]
-        if partner_tex:
-            parts.append(f"[相手: {partner_tex}]")
-        return "\n".join(parts)
     return f"[自分: {edge}]"
 
 
@@ -2410,11 +2250,46 @@ def compute_style_sampling_target(state):
     return round(float(sc["temp"]) + tb_delta, 3), round(float(sc["top_p"]) + pb_delta, 3), None
 
 
+def get_active_user_memory(state):
+    """ユーザー記憶3世代リングから (最新世代dict or None, [1代前, 2代前]) を返す"""
+    um = state.get("user_memory") if isinstance(state, dict) else None
+    active = list(um.get("active") or []) if isinstance(um, dict) else []
+    active = [x for x in active if isinstance(x, dict)][-3:]
+    if not active:
+        return None, []
+    return active[-1], list(reversed(active[:-1]))
+
+
+def format_user_memory_history_line(state):
+    """過去2世代の歩みを1行の軌跡へ圧縮する（最新世代が現在であることを明示）"""
+    _, prevs = get_active_user_memory(state)
+    if not prevs:
+        return ""
+    parts = []
+    for idx, item in enumerate(prevs, 1):
+        segs = []
+        nm = str(item.get("ai_name") or "").strip()
+        fl = str(item.get("floor") or "").strip()
+        ds = str(item.get("distance") or "").strip()
+        if nm:
+            segs.append(f"名「{nm}」")
+        if fl:
+            segs.append(f"床「{fl}」")
+        if ds:
+            segs.append(f"立ち位置「{ds}」")
+        if segs:
+            parts.append(f"[{idx}代前] " + "・".join(segs))
+    return ("これまでの歩み（最新が現在）: " + " ← ".join(parts)) if parts else ""
+
+
 def compute_affection_triad(state):
-    """Ver.10.5: 赤い床（愛着/愛護）× 思考3軸（基準/探求/発想）サマリ"""
+    """ユーザー記憶の最新（床・立ち位置）× 思考3軸（基準/探求/発想）サマリ"""
     aff = ensure_affection_state(state)
     lf = aff["love_form"]
     lf_prof = LOVE_FLOOR_PROFILES[lf]
+    latest_um, _ = get_active_user_memory(state)
+    custom_floor = str((latest_um or {}).get("floor") or "").strip()
+    custom_dist = str((latest_um or {}).get("distance") or "").strip()
     mode = aff["mode"]
     breath = aff.get("breath", "normal")
     expr, cue = STYLE_PROFILES[mode]["breaths"][breath]
@@ -2422,7 +2297,9 @@ def compute_affection_triad(state):
         "love_form": lf,
         "love_persona": lf_prof["persona_label"],
         "floor": lf,
-        "floor_phrase": lf_prof["phrase"],
+        "floor_phrase": custom_floor or lf_prof["phrase"],
+        "distance": custom_dist,
+        "user_memory_gen": int((latest_um or {}).get("gen", 0) or 0),
         "floor_ui_label": lf_prof["ui_label"],
         "mode": mode,
         "stance_name": STYLE_PROFILES[mode]["stance_name"],
@@ -2465,8 +2342,9 @@ def build_genesis_l0_messages(
     gen = ensure_genesis_state(state)
     ensure_speech_and_self_name_state(state)
 
-    ai_name = str(gen.get("ai_name") or "").strip()
-    user_call = str(gen.get("user_call") or "").strip() or "あなた"
+    latest_um, _ = get_active_user_memory(state)
+    ai_name = str((latest_um or {}).get("ai_name") or gen.get("ai_name") or "").strip()
+    user_call = str((latest_um or {}).get("user_call") or gen.get("user_call") or "").strip() or "あなた"
     fp = str(gen.get("ai_first_person") or "").strip() or ai_name or "わたし"
     love_form = normalize_love_form(gen.get("love_form"), default="愛着")
 
@@ -2475,17 +2353,22 @@ def build_genesis_l0_messages(
     eff_grey_n = int(grey_layer_count) if grey_layer_count is not None else len(clean_stg)
     grey = describe_grey_staging_layer(eff_grey_n)
 
-    # Ver.10.9: S2裏L0（条件A・SYS:0維持・寸劇挨拶撤去・輪郭先頭配置＋黒定義1行）
     _ = (fp, love_form)
     rel_line = (
         f"あなたの名前は「{ai_name}」、相手の呼び方は「{user_call}」。"
         if ai_name
         else f"相手の呼び方は「{user_call}」。"
     )
+    hist_line = format_user_memory_history_line(state)
+    body_lines = [rel_line]
+    if hist_line:
+        body_lines.append(hist_line)
+    body_lines.append(BLACK_CONTOUR_RULE)
+    body_block = "\n".join(body_lines)
     if include_mood_seed:
-        u0 = f"{build_l0_mood_seed(state)}\n\n{rel_line}\n{BLACK_CONTOUR_RULE}"
+        u0 = f"{build_l0_mood_seed(state)}\n\n{body_block}"
     else:
-        u0 = f"{rel_line}\n{BLACK_CONTOUR_RULE}"
+        u0 = body_block
     a0 = f"承知しました、{user_call}。"
     a1 = (
         f"承知しました、{user_call}。これまでの記憶と机の端の{grey['label']}を確認しています。"
@@ -2877,11 +2760,6 @@ def merge_unified_memory_and_saccade(recalled_lines, saccade_block=""):
     return [], "", unified_block
 
 
-def merge_dated_memory_and_saccade(recalled_lines, saccade_block=""):
-    """後方互換ラッパ（Ver.10.4 統合タイムライン1本化へ委譲）"""
-    return merge_unified_memory_and_saccade(recalled_lines, saccade_block=saccade_block)
-
-
 def find_throat_ungrounded_claims(draft_text, visible_corpus, ignore_names=()):
     """
     Ver.10.8 喉元1ビット・センサー（純CPU・事前語彙辞書ゼロ）:
@@ -2917,11 +2795,6 @@ def find_throat_ungrounded_claims(draft_text, visible_corpus, ignore_names=()):
     for m in _THROAT_PERSON_RE.findall(d_norm):
         _check(m)
     return hits
-
-
-def build_visibility_gap_mirror(*args, **kwargs):
-    """後方互換スタブ（Ver.10.8で事前語彙当ては廃止・資料参照ターンの喉元1ビットシャッターへ移行）"""
-    return ""
 
 
 def _unit_family(u):

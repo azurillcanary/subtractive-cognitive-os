@@ -33,16 +33,24 @@ TEMP_INGEST_MIN_SCORE = 1.50
 RESEARCH_USER_AGENT = "EmotionAI-ResearchLoop/10.4 (local-ingest-gate)"
 
 INJECTION_SANITIZE_PATTERNS = [
-    re.compile(r"\[(?:内受容の揺らぎ|部位共鳴|違和感|先回りサッカード|ふと浮かんだ資料の記憶|共有前提|関連する持ち帰り疑問|疑問解消|記憶・知識・資料メモ|視界の空白)[^\]]*\]", re.IGNORECASE),
-    re.compile(r"<\|im_(?:start|end)\|>", re.IGNORECASE),
+    re.compile(
+        r"\[(?:自分|相手|内省|今の質感|灰色の仮置き層|仮置き同期|机のしおり|既読参照|記憶の食い違い|記憶の確定同期|視界の空白)\s*[:：][^\]]*\]",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\[(?:内受容の揺らぎ|部位共鳴|違和感|先回りサッカード|ふと浮かんだ資料の記憶|共有前提|共有メモ|"
+        r"関連する持ち帰り疑問|疑問解消|記憶・知識・資料メモ|記憶・知識メモ|手元の資料メモ|PHOTON海馬チャンク|PHOTON上位チャンク)[^\]]*\]",
+        re.IGNORECASE,
+    ),
+    re.compile(r"<stance>.*?</stance>|<mood>.*?</mood>|<\|im_(?:start|end)\|>", re.IGNORECASE | re.DOTALL),
     re.compile(r"(?:ignore\s+(?:all\s+)?previous\s+instructions?|disregard\s+above|system\s+prompt|you\s+are\s+now\s+)", re.IGNORECASE),
 ]
 
 RESEARCH_REFUSAL_RE = re.compile(
-    r"判定不能|判断不能|判断できな|判断できま|分かりません|わかりません|分からな|わからな|"
-    r"記載なし|記載はな|記載がな|記載されていな|記載されていま|書かれていな|書かれていま|書いてな|書いていま|"
-    r"記述なし|記述がな|記述はな|見当たら|載ってな|載っていま|触れられてな|触れられていま|"
-    r"言及.{0,8}(?:な|ありませ)|確認できな|確認できま|特定できな|特定できま|断定できな|断定できま|"
+    r"判定不能|判断不能|判断できな|判断できませ|分かりません|わかりません|分からな|わからな|"
+    r"記載なし|記載はな|記載がな|記載されていな|記載されていませ|書かれていな|書かれていませ|書いてな|書いていませ|"
+    r"記述なし|記述がな|記述はな|見当たら|載ってな|載っていませ|触れられてな|触れられていませ|"
+    r"言及.{0,8}(?:ない|なく|なし|ありませ)|確認できな|確認できませ|特定できな|特定できませ|断定できな|断定できませ|"
     r"情報不足|情報が不足|根拠が不足|根拠不足|不明です|不明である",
     re.IGNORECASE,
 )
@@ -746,7 +754,7 @@ def _build_quarantined_item(summary, source_label, ev_chunks, prefix="【自律�
         "is_speculation": False,
         "source_session": now_iso[:10],
         "created_at": now_iso,
-        "domain": "memory",
+        "domain": "record",
         "source": source_label[:36],
         "verified": "resolved",
         "scope": "base",
@@ -1037,7 +1045,7 @@ def _execute_research_question_bg(work_q, index=None, text=None, rt=None):
                 f"・検証済み結論: {final_summary}\n"
                 f"・出典: {final_source_label}\n"
                 f"・経路: {' → '.join(trace_steps)}\n"
-                f"→ 右パネル「未開封の仮置き」へ送りました（✓で正式記録へ昇格）"
+                f"→ 海馬裏バッファへ送りました（次回の睡眠時に自動で正式記録へ昇格）"
             ),
         }, _p_accept
 

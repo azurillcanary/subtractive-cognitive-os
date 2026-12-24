@@ -20,3 +20,4 @@ mitsume-engine/
 tools/
 起動_Gemma4.bat
 起動_YASAKANI.bat
+suppress_cn_precision_ids.json

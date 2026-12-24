@@ -609,7 +609,7 @@ def recall_unified_memories(all_entries, user_text, had_saccade=False, exclude_i
             + len(ov) * 2.2 + len(strong_single) * 1.5 + len(syn_ov) * 0.8 + len(cat_ov) * 1.2
         )
 
-        line = ring0.format_l1_parallax_line(e, include_date=True)
+        line = ring0.format_l1_memory_line(e, include_date=True)
         if src and src not in _GENERIC_SOURCES and src not in line:
             line = f"{line}（出典:{src}）"
         if st_v == "superseded":
@@ -650,17 +650,17 @@ def select_l1_unified_sections(st, all_entries, max_seated=6, max_staging=4):
         else:
             primary_pool.append(e)
 
-    selected_cores = sorted(core_pool, key=ring0.compute_ring_seat_strength)[-4:]
+    selected_cores = sorted(core_pool, key=ring0.compute_memory_seat_strength)[-4:]
     rem = max(0, max_seated - len(selected_cores))
-    selected_primary = sorted(primary_pool, key=ring0.compute_ring_seat_strength)[-rem:] if rem > 0 else []
+    selected_primary = sorted(primary_pool, key=ring0.compute_memory_seat_strength)[-rem:] if rem > 0 else []
     rem2 = max(0, rem - len(selected_primary))
-    selected_ref = sorted(ref_pool, key=ring0.compute_ring_seat_strength)[-rem2:] if rem2 > 0 else []
+    selected_ref = sorted(ref_pool, key=ring0.compute_memory_seat_strength)[-rem2:] if rem2 > 0 else []
 
     seated_lines = []
     selected_ids = []
     seen_s = set()
     for rec in selected_cores + selected_primary + selected_ref:
-        ln = ring0.format_l1_parallax_line(rec, include_date=True)
+        ln = ring0.format_l1_memory_line(rec, include_date=True)
         if ln and ln not in seen_s:
             seen_s.add(ln)
             seated_lines.append(ln)

@@ -60,19 +60,105 @@ LLAMA_ID_SLOT = int(_LLAMA_ID_SLOT_RAW) if _LLAMA_ID_SLOT_RAW.lstrip("-").isdigi
 APP_PORT = int(os.environ.get("APP_PORT", "8090"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEMORY_DIR = os.path.join(BASE_DIR, "memory")
-STATE_PATH = os.path.join(MEMORY_DIR, "state.json")
+LEGACY_STATE_PATH = os.path.join(MEMORY_DIR, "state.json")
+
+
+def _resolve_state_path(memory_dir, base_dir, engine_backend, raw_env=None):
+    """既定は memory/state_{backend}.json へ分離。環境変数 STATE_PATH 指定時はそちらを優先"""
+    raw = (os.environ.get("STATE_PATH", "") if raw_env is None else str(raw_env)).strip().strip('"')
+    if raw:
+        path = os.path.abspath(raw) if os.path.isabs(raw) else os.path.abspath(os.path.join(base_dir, raw))
+    else:
+        be_raw = str(engine_backend or "default").strip().lower()
+        safe_be = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in be_raw) or "default"
+        path = os.path.join(memory_dir, f"state_{safe_be}.json")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    return path
+
+
+def _prepare_engine_state_file(state_path, legacy_path, engine_backend):
+    """初回のみ旧 state.json から安全コピー移行し、共有時のエンジン切替ではキャッシュ系のみ自動クリア"""
+    import json as _st_json
+    be = str(engine_backend or "default").strip().lower()
+    st_abs = os.path.abspath(state_path)
+    leg_abs = os.path.abspath(legacy_path)
+
+    def _clear_engine_caches(data):
+        if isinstance(data, dict):
+            data["session_prefix_l0_l1"] = []
+            if "yasakani_anchor" in data:
+                v = data["yasakani_anchor"]
+                if isinstance(v, dict):
+                    data["yasakani_anchor"] = {}
+                elif isinstance(v, list):
+                    data["yasakani_anchor"] = []
+                elif isinstance(v, str):
+                    data["yasakani_anchor"] = ""
+                else:
+                    data.pop("yasakani_anchor", None)
+            if "yasakani_anchor_stale" in data:
+                data["yasakani_anchor_stale"] = True
+            if "yasakani_last_rebake_turn" in data:
+                data["yasakani_last_rebake_turn"] = 0
+            data["last_engine_backend"] = be
+        return data
+
+    if (not os.path.exists(st_abs)) and (st_abs != leg_abs) and os.path.exists(leg_abs):
+        try:
+            with open(leg_abs, "r", encoding="utf-8", errors="replace") as f:
+                data = _st_json.load(f)
+            if isinstance(data, dict):
+                _clear_engine_caches(data)
+                with open(st_abs, "w", encoding="utf-8", newline="\n") as f:
+                    _st_json.dump(data, f, ensure_ascii=False, indent=2)
+                print(f"[STATE-MIGRATE] 旧 state.json -> {os.path.basename(st_abs)} へ初回移行しました（元ファイル保持・キャッシュ系クリア済）", flush=True)
+                return "migrated"
+        except Exception as _e:
+            print(f"[STATE-MIGRATE] 初回移行をスキップしました: {_e}", flush=True)
+            return "error"
+
+    if os.path.exists(st_abs):
+        try:
+            with open(st_abs, "r", encoding="utf-8", errors="replace") as f:
+                data = _st_json.load(f)
+            if isinstance(data, dict):
+                prev_be = str(data.get("last_engine_backend") or "").strip().lower()
+                if prev_be and prev_be != be:
+                    _clear_engine_caches(data)
+                    with open(st_abs, "w", encoding="utf-8", newline="\n") as f:
+                        _st_json.dump(data, f, ensure_ascii=False, indent=2)
+                    print(f"[STATE-SWITCH] backend {prev_be} -> {be} の切替を検知しキャッシュ系のみクリアしました", flush=True)
+                    return "switched"
+                if not prev_be:
+                    data["last_engine_backend"] = be
+                    with open(st_abs, "w", encoding="utf-8", newline="\n") as f:
+                        _st_json.dump(data, f, ensure_ascii=False, indent=2)
+                    return "stamped"
+        except Exception:
+            pass
+    return "noop"
+
+
+STATE_PATH = _resolve_state_path(MEMORY_DIR, BASE_DIR, ENGINE_BACKEND)
+_prepare_engine_state_file(STATE_PATH, LEGACY_STATE_PATH, ENGINE_BACKEND)
 LTM_PATH = os.path.join(MEMORY_DIR, "long_term_memory.json")
+_RAW_USER_MEM_PATH = os.environ.get("USER_MEM_PATH", "").strip().strip('"')
+if _RAW_USER_MEM_PATH:
+    USER_MEM_PATH = (
+        os.path.abspath(_RAW_USER_MEM_PATH)
+        if os.path.isabs(_RAW_USER_MEM_PATH)
+        else os.path.abspath(os.path.join(BASE_DIR, _RAW_USER_MEM_PATH))
+    )
+else:
+    USER_MEM_PATH = os.path.join(MEMORY_DIR, "user_memory.json")
+os.makedirs(os.path.dirname(os.path.abspath(USER_MEM_PATH)), exist_ok=True)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+from extensions import load_extension as _load_os_extension
+EXT = _load_os_extension()
 DOCS_PATH = os.path.join(MEMORY_DIR, "doc_chunks.json")
 TEMP_DOCS_PATH = os.path.join(MEMORY_DIR, "temp_chunks.json")
 INBOX_DIR = os.path.join(BASE_DIR, "inbox")
-
-# Ver.6 Phase 3.3：手元2枠未カバー固有名優先 ＋ arXiv/Wikipedia検索クエリ最適化
-RESEARCH_MAX_ATTEMPTS = 2
-RESEARCH_HTTP_TIMEOUT = 10
-RESEARCH_SUMMARY_MIN_LEN = 8
-RESEARCH_SUMMARY_MAX_LEN = 85
-TEMP_INGEST_MIN_SCORE = 1.50
-RESEARCH_USER_AGENT = "SubtractiveCognitiveOS-ResearchLoop/1.0 (local-research-tool)"
 
 # Ver.9.1 スロット聖域分離（Lane 0: 会話KV専用聖域 / Lane 1+: 睡眠・調査・検証の並列裏レーン）
 from contextlib import contextmanager
@@ -121,9 +207,10 @@ def _atomic_write_json(path, obj):
 
 
 _CONCURRENT_EXT_KEYS = (
-    "pinned_anchors", "dev_exp_tag",
+    "pinned_anchors", "dev_exp_tag", "user_memory",
     "mitsume_ear_enabled", "daytime_append_only", "ephemeral_sticky_notes",
     "question_attempts", "question_flags", "last_rejected_pending",
+    "seen_chunk_turns",  # 推論中の資料削除による既読リセットがコミット時に巻き戻るのを防止
 )
 
 
@@ -243,11 +330,6 @@ def _commit_work_state_safe(target_state, work_state, base_snapshot=None, base_r
         target_state[k] = v
     _STATE_REV += 1
     return True
-
-
-def _restore_state_in_place(target_state, snapshot):
-    """互換ラッパ"""
-    _commit_work_state_safe(target_state, snapshot)
 
 
 @contextmanager
@@ -1352,9 +1434,9 @@ def build_cpu_resolved_memory_text(question_text, user_text, saccade):
     tech_ents = []
     seen_ent = set()
 
-    for slot_key in ("left", "left2", "right"):
-        ch = (saccade or {}).get(slot_key)
-        if not ch:
+    _all_sac_chunks = [(saccade or {}).get(k) for k in ("left", "left2", "right")] + list((saccade or {}).get("extra_lefts") or [])
+    for ch in _all_sac_chunks:
+        if not isinstance(ch, dict):
             continue
         h = str(ch.get("heading", "")).strip()
         if h and h not in headings:
@@ -1387,14 +1469,149 @@ def build_cpu_resolved_memory_text(question_text, user_text, saccade):
 # 2. 長期記憶・仮記憶ゲート（pending_memories）・ステート管理
 # ==============================================================================
 
+def load_user_memory(st=None):
+    """ユーザー記憶（自分の名前・ありたい自分(床)・相手との立ち位置の3世代リング）を読み込む"""
+    os.makedirs(MEMORY_DIR, exist_ok=True)
+    if os.path.exists(USER_MEM_PATH):
+        try:
+            with open(USER_MEM_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            active = [x for x in (data.get("active") or []) if isinstance(x, dict)][-3:]
+            archive = [x for x in (data.get("archive") or []) if isinstance(x, dict)][-50:]
+            return {"version": 1, "active": active, "archive": archive, "updated_at": data.get("updated_at", "")}
+        except Exception:
+            pass
+    # 初回のみ既存の genesis_memory から第1世代を初期シード
+    gen = (st.get("genesis_memory") if isinstance(st, dict) else None) or {}
+    active = []
+    if isinstance(gen, dict) and gen.get("completed") and gen.get("ai_name"):
+        lf = ring0.normalize_love_form(gen.get("love_form"), default="愛着")
+        active.append({
+            "gen": 1,
+            "ai_name": str(gen.get("ai_name") or "").strip()[:24],
+            "user_call": str(gen.get("user_call") or "").strip()[:20] or "あなた",
+            "floor": ring0.LOVE_FLOOR_PROFILES[lf]["phrase"],
+            "distance": "",
+            "updated_at": str(gen.get("completed_at") or datetime.now().isoformat(timespec="seconds")),
+        })
+    obj = {"version": 1, "active": active, "archive": [], "updated_at": datetime.now().isoformat(timespec="seconds")}
+    if active:
+        _atomic_write_json(USER_MEM_PATH, obj)
+    return obj
+
+
+def save_user_memory(um):
+    active = [x for x in (um.get("active") or []) if isinstance(x, dict)]
+    archive = [x for x in (um.get("archive") or []) if isinstance(x, dict)]
+    while len(active) > 3:
+        archive.append(active.pop(0))
+    payload = {
+        "version": 1,
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "active": active,
+        "archive": archive[-50:],
+    }
+    _atomic_write_json(USER_MEM_PATH, payload)
+    return payload
+
+
+def save_user_memory_generation(ai_name="", user_call="", floor="", distance="", mode="shift"):
+    global _SESSION_EPOCH
+    um = load_user_memory(STATE)
+    active = list(um.get("active") or [])
+    archive = list(um.get("archive") or [])
+    prev = active[-1] if active else {}
+
+    an = str(ai_name if ai_name is not None else prev.get("ai_name", "")).strip()[:24]
+    uc = str(user_call if user_call is not None else prev.get("user_call", "")).strip()[:20]
+    fl = str(floor if floor is not None else prev.get("floor", "")).strip()[:80]
+    ds = str(distance if distance is not None else prev.get("distance", "")).strip()[:80]
+    if not an:
+        an = str((STATE.get("genesis_memory") or {}).get("ai_name") or "").strip()[:24]
+    if not uc:
+        uc = str((STATE.get("genesis_memory") or {}).get("user_call") or "").strip()[:20] or "あなた"
+    if not an and not fl and not ds:
+        raise ValueError("名前・ありたい自分（床）・立ち位置のいずれかを入力してください")
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    if mode == "edit" and active:
+        gen_no = int(active[-1].get("gen", len(active)) or len(active))
+        active[-1] = {
+            "gen": gen_no,
+            "ai_name": an,
+            "user_call": uc,
+            "floor": fl,
+            "distance": ds,
+            "updated_at": now_iso,
+        }
+        action_lbl = f"最新（第{gen_no}世代）を更新しました"
+    else:
+        max_gen = max((int(x.get("gen", 0) or 0) for x in active + archive), default=0)
+        gen_no = max_gen + 1
+        active.append({
+            "gen": gen_no,
+            "ai_name": an,
+            "user_call": uc,
+            "floor": fl,
+            "distance": ds,
+            "updated_at": now_iso,
+        })
+        action_lbl = f"第{gen_no}世代として刻みました（直近3世代を保持・最新を参照）"
+
+    saved = save_user_memory({"active": active, "archive": archive})
+    STATE["user_memory"] = saved
+    if an:
+        STATE["identity"] = {"ai_first_person": an, "ai_name": an, "user_call": uc}
+        ring0.ensure_genesis_state(STATE).update({
+            "completed": True,
+            "ai_name": an,
+            "user_call": uc,
+            "ai_first_person": an,
+            "completed_at": now_iso,
+        })
+    _SESSION_EPOCH += 1
+    STATE["session_prefix_l0_l1"] = []
+    STATE["seen_chunk_turns"] = {}
+    save_state(STATE)
+    return {"ok": True, "message": f"ユーザー記憶の{action_lbl}", "state": get_ui_state_payload(STATE)}
+
+
+def delete_user_memory_generation(gen_no=None, clear_all=False):
+    global _SESSION_EPOCH
+    um = load_user_memory(STATE)
+    active = list(um.get("active") or [])
+    archive = list(um.get("archive") or [])
+    if clear_all:
+        archive.extend(active)
+        active = []
+        msg = "ユーザー記憶のアクティブ3世代をクリアしました（過去分はアーカイブへ退避）"
+    elif gen_no is not None:
+        g = int(gen_no)
+        removed = [x for x in active if int(x.get("gen", -1) or -1) == g]
+        if not removed:
+            raise ValueError(f"第{g}世代が見つかりません")
+        active = [x for x in active if int(x.get("gen", -1) or -1) != g]
+        msg = f"ユーザー記憶の第{g}世代を削除しました"
+    else:
+        raise ValueError("削除対象の世代を指定してください")
+    saved = save_user_memory({"active": active, "archive": archive})
+    STATE["user_memory"] = saved
+    _SESSION_EPOCH += 1
+    STATE["session_prefix_l0_l1"] = []
+    STATE["seen_chunk_turns"] = {}
+    save_state(STATE)
+    return {"ok": True, "message": msg, "state": get_ui_state_payload(STATE)}
+
+
 def get_identity_cfg(st=None):
+    latest_um, _ = ring0.get_active_user_memory(st) if isinstance(st, dict) else (None, [])
     gen = (st or {}).get("genesis_memory") if isinstance(st, dict) else {}
     d = (st or {}).get("identity") if isinstance(st, dict) else {}
     if not isinstance(gen, dict): gen = {}
     if not isinstance(d, dict): d = {}
-    nm = str(gen.get("ai_name") or d.get("ai_name") or "").strip()[:24]
+    nm = str((latest_um or {}).get("ai_name") or gen.get("ai_name") or d.get("ai_name") or "").strip()[:24]
     fp = str(gen.get("ai_first_person") or d.get("ai_first_person") or nm or "わたし").strip()[:12]
-    uc = str(gen.get("user_call") or d.get("user_call") or "先輩").strip()[:20]
+    uc = str((latest_um or {}).get("user_call") or gen.get("user_call") or d.get("user_call") or "あなた").strip()[:20]
     return {"ai_first_person": fp, "ai_name": nm, "user_call": uc}
 
 
@@ -1420,11 +1637,6 @@ def find_relevant_ltms(st, user_text, had_saccade=False, exclude_ids=None, limit
     eff_lim = limit_mem if limit_mem is not None else None
     unified = find_unified_ltms(st, user_text, had_saccade=had_saccade, exclude_ids=exclude_ids, limit=eff_lim)
     return unified, []
-
-
-def find_relevant_record_ltms(st, user_text, had_saccade=False, limit=4):
-    """後方互換ラッパ（Ver.10.4 統合想起へ委譲）"""
-    return find_unified_ltms(st, user_text, had_saccade=had_saccade, limit=limit)
 
 
 def find_active_protected_conflict(st, user_text):
@@ -1990,6 +2202,7 @@ def load_state():
     else:
         st = json.loads(json.dumps(DEFAULT_STATE, ensure_ascii=False))
     st, changed = ensure_state_schema(st)
+    st["user_memory"] = load_user_memory(st)
     if changed or not os.path.exists(STATE_PATH):
         save_state(st)
     return st
@@ -2131,7 +2344,7 @@ def get_ui_state_payload(st):
         {
             "id": e.get("id", ""),
             "text": e.get("text", ""),
-            "display_text": ring0.format_l1_parallax_line(e).lstrip("・"),
+            "display_text": ring0.format_l1_memory_line(e).lstrip("・"),
             "status": e.get("status", "promoted"),
             "superseded_by": e.get("superseded_by", ""),
             "weight": e.get("weight", "mid"),
@@ -2150,11 +2363,13 @@ def get_ui_state_payload(st):
     payload["affection_axis"] = dict(ring0.ensure_affection_state(st))
     payload["affection_triad"] = ring0.compute_affection_triad(st)
     payload["affection_modes"] = dict(ring0.AFFECTION_MODES)
-    payload["floor_modes"] = dict(ring0.FLOOR_PROFILES)
+    payload["floor_modes"] = dict(ring0.LOVE_FLOOR_PROFILES)
+    st["user_memory"] = load_user_memory(st)
+    payload["user_memory"] = dict(st["user_memory"])
     payload["genesis_memory"] = dict(ring0.ensure_genesis_state(st))
     payload["zero_system_prompt"] = bool(st.get("zero_system_prompt", True))
     payload["genesis_l0_messages"] = ring0.build_genesis_l0_messages(st)
-    payload["mitsume_ear_enabled"] = bool(st.get("mitsume_ear_enabled", True))
+    payload["mitsume_ear_enabled"] = bool(st.get("mitsume_ear_enabled", False))
     payload["daytime_append_only"] = bool(st.get("daytime_append_only", True))
     payload["ephemeral_sticky_notes"] = bool(st.get("ephemeral_sticky_notes", False))
     payload["parallel_slots"] = ENGINE_PARALLEL_SLOTS
@@ -2180,9 +2395,8 @@ def get_ui_state_payload(st):
 igate.bind_runtime(sys.modules[__name__])
 STATE = load_state()
 MITSUME_EAR = ring0.MitsumeEar()
-MITSUME_EAR.ensure_loaded()
-
-
+if STATE.get("mitsume_ear_enabled", False):
+    MITSUME_EAR.ensure_loaded()
 # ==============================================================================
 # 3. サンプリング制御・2層視界構築・一方通行バルブ（Ver.10.3 物理3軸純化版）
 # ==============================================================================
@@ -2195,32 +2409,15 @@ def _resolve_optional_max_tokens():
 
 
 def calc_sampling(ans, st=None, mode="normal"):
-    opt_max_tok = _resolve_optional_max_tokens()
-    if mode == "sleep":
-        return {"temperature": 0.35, "top_p": 0.85, "max_tokens": opt_max_tok}
-    if mode == "dream":
-        return {"temperature": 0.88, "top_p": 0.94, "max_tokens": opt_max_tok}
-    if mode == "verify":
-        return {"temperature": 0.20, "top_p": 0.85, "max_tokens": opt_max_tok}
-
-    drift_damp = 0.0
-    fat_damp = 0.0
-    b1_tb, b1_pb = 0.0, 0.0
-    base_temp, base_top_p = (0.56, 0.86)
-    if isinstance(st, dict):
-        base_temp, base_top_p, _ = ring0.compute_style_sampling_target(st)
-        d_val = float((st.get("pivots") or {}).get("drift", DRIFT_HOME) or 0.0)
-        if d_val > 0.0:
-            drift_damp = min(0.08, d_val * 0.03)
-        gov = st.get("governor") or {}
-        fat_damp = float(gov.get("fatigue_damp", 0.0) or 0.0)
-        _b1 = st.get("min_b1_state") or {}
-        b1_tb = float(_b1.get("active_temp_bias", 0.0) or 0.0)
-        b1_pb = float(_b1.get("active_top_p_bias", 0.0) or 0.0)
-    t_lo = 0.35 if (b1_tb < -1e-6 or fat_damp > 0.05) else 0.42
-    temp = round(max(t_lo, min(0.84, base_temp - drift_damp - fat_damp + b1_tb)), 2)
-    top_p = round(max(0.72, min(0.95, base_top_p + b1_pb)), 2)
-    return {"temperature": temp, "top_p": top_p, "max_tokens": opt_max_tok}
+    """サンプリング計算（純粋減算コア既定は固定基準値 / 拡張装着時は EXT へ委譲）"""
+    return EXT.calc_sampling(
+        ans,
+        st=st,
+        mode=mode,
+        opt_max_tok=_resolve_optional_max_tokens(),
+        drift_home=DRIFT_HOME,
+        ring0=ring0,
+    )
 
 
 def build_intero_layered(
@@ -2280,43 +2477,14 @@ def build_intero_layered(
 
 
 def build_ephemeral_valve(st, gear_num=2, has_gap_mirror=False):
-    """Ring 0 -> Ring 3 精神的オノマトペ質感バルブ（SYS:0完全統一・平常時0文字・発火時最大2レバー）"""
-    ic = get_identity_cfg(st)
-    cur_turn = int(st.get("turn_counter", 0) or 0)
-    sn_cue, sn_cliff = ring0.consume_self_name_cue(
+    """質感バルブ構築（純粋減算コア既定は無発火 / 拡張装着時は EXT へ委譲）"""
+    return EXT.build_ephemeral_valve(
         st,
-        turn_no=cur_turn,
-        ai_name=ic.get("ai_name", ""),
-        user_call=ic.get("user_call", ""),
+        gear_num=gear_num,
+        has_gap_mirror=has_gap_mirror,
+        get_identity_cfg=get_identity_cfg,
+        ring0=ring0,
     )
-    _gov = st.get("governor") or {}
-    _raw_entries = _gov.get("last_valve_entries") or []
-    base_lines = ring0.filter_emergency_valve_lines(_raw_entries)
-    valve_lines = []
-    if has_gap_mirror:
-        # Ver.10.8 調停ルール: 青(安全・停止) > 赤(推進・調律) — 空白シャッター時は単独停止
-        valve_lines = ["ぴしっと青く口が閉じる"]
-        vpin = ""
-    else:
-        if sn_cue and sn_cue not in valve_lines:
-            valve_lines.append(sn_cue)
-        for ln in base_lines:
-            if ln and ln not in valve_lines:
-                valve_lines.append(ln)
-        _has_b1_entry = any(isinstance(x, (tuple, list)) and len(x) >= 1 and str(x[0]) == "B1" for x in _raw_entries)
-        vpin = "" if _has_b1_entry else (st.get("min_b1_state") or {}).get("volatile_pin", "")
-    text = ring0.build_ring3_valve_block(valve_lines, gear_num=gear_num, volatile_pin=vpin)
-    if not text:
-        return "", "none", "", sn_cliff
-    compact_list = []
-    for x in valve_lines[:2]:
-        sx = str(x).strip()
-        if sx and sx not in compact_list:
-            compact_list.append(sx)
-    if vpin and gear_num != 1 and len(compact_list) < 2 and vpin not in compact_list:
-        compact_list.append(vpin)
-    requested_compact = " / ".join(compact_list)
-    return text, "texture_cue", requested_compact, sn_cliff
 
 
 # ==============================================================================
@@ -2454,10 +2622,20 @@ def post_chat_stream(url, payload, mode="normal", use_breaker=True, timeout=300)
 
             if use_breaker and acc_content:
                 cur_txt = "".join(acc_content)
-                if len(cur_txt) >= 16:
-                    cut_pos, reason = ring0.detect_structural_collapse(cur_txt, mode=mode)
+                # 思考ブロック生成中は</think>到着までブレーカー判定を保留し、本文到達後のみ監視する
+                _check_txt = cur_txt
+                _think_prefix = ""
+                if "<think>" in cur_txt or "</think>" in cur_txt:
+                    if "</think>" not in cur_txt:
+                        _check_txt = ""
+                    else:
+                        _th_idx = cur_txt.index("</think>") + len("</think>")
+                        _think_prefix = cur_txt[:_th_idx]
+                        _check_txt = cur_txt[_th_idx:]
+                if len(_check_txt) >= 16:
+                    cut_pos, reason = ring0.detect_structural_collapse(_check_txt, mode=mode, streaming=True)
                     if cut_pos is not None and cut_pos > 0:
-                        acc_content = [cur_txt[:cut_pos].rstrip()]
+                        acc_content = [(_think_prefix + _check_txt[:cut_pos]).rstrip()]
                         breaker_reason = reason
                         break
 
@@ -2474,6 +2652,7 @@ def _trim_loop_tail(txt, mode="normal"):
         "<stance>",
         "<mood>",
         "[自分:",
+        "[内省:",
         "[仮置き同期:",
         "[机のしおり:",
         "[既読参照:",
@@ -2879,8 +3058,27 @@ def _format_engine_kv_info(tm):
     return f"{eng_lbl} ({LLAMA_URL}) / 入力:{pt}{kv_s} 生成:{ct}{rt_s}{tps_s}{cm}{pf_s}"
 
 
-def _build_chat_payload(msgs, temp, top_p, max_tok=None, use_slot=True, stop=None, lane="chat", grammar=None):
-    """Ver.10.9 バックエンド別ペイロード構築（GBNF grammar対応・max_tok=None時は出力無制限）"""
+
+
+def _apply_stance_sampling(samp, stance_mode):
+    """3軸スタンス連動（EXT へ委譲・思考強制なし）"""
+    return EXT.apply_stance_sampling(samp, stance_mode)
+
+
+def _build_chat_payload(
+    msgs,
+    temp,
+    top_p,
+    max_tok=None,
+    use_slot=True,
+    stop=None,
+    lane="chat",
+    grammar=None,
+    enable_thinking=None,
+    thinking_budget=None,
+    min_answer_tokens=None,
+):
+    """Ver.10.9 バックエンド別ペイロード構築（GBNF grammar対応・3軸思考ON/OFF連動・max_tok=None時は出力無制限）"""
     stop_4 = list(stop or ["[今の質感:", "[自分:", "[相手:", "\nHuman:"])[:4]
     pl = {
         "model": ENGINE_MODEL,
@@ -2892,10 +3090,16 @@ def _build_chat_payload(msgs, temp, top_p, max_tok=None, use_slot=True, stop=Non
     }
     if max_tok is not None and int(max_tok) > 0:
         pl["max_tokens"] = int(max_tok)
-    _en_think = (os.environ.get("ENGINE_THINKING") or os.environ.get("YASAKANI_THINKING") or "0").strip() == "1"
+    _env_think = (os.environ.get("ENGINE_THINKING") or os.environ.get("YASAKANI_THINKING") or "0").strip() == "1"
+    _en_think = _env_think if enable_thinking is None else bool(enable_thinking)
     if ENGINE_BACKEND == "yasakani":
         is_chat = (lane == "chat") and bool(use_slot)
         pl["chat_template_kwargs"] = {"enable_thinking": _en_think}
+        if _en_think:
+            if thinking_budget is not None and int(thinking_budget) > 0:
+                pl["thinking_budget"] = int(thinking_budget)
+            if min_answer_tokens is not None and int(min_answer_tokens) > 0:
+                pl["min_answer_tokens"] = int(min_answer_tokens)
         if os.environ.get("YASAKANI_CACHE_PROMPT", "1").strip() != "0":
             pl["cache_prompt"] = is_chat
         if is_chat and LLAMA_ID_SLOT is not None:
@@ -2915,19 +3119,31 @@ def _build_chat_payload(msgs, temp, top_p, max_tok=None, use_slot=True, stop=Non
             pl["id_slot"] = LLAMA_CHAT_SLOT
         elif (not is_chat) and LLAMA_BG_SLOT is not None:
             pl["id_slot"] = LLAMA_BG_SLOT
-    if grammar and ENGINE_BACKEND in ("llama_cpp", "yasakani"):
+    if grammar and ENGINE_BACKEND == "llama_cpp":
         pl["grammar"] = str(grammar)
     # openai / lmstudio / ollama は純粋 OpenAI 互換フィールドのみ送信（400エラー防止）
     return pl
 
 
 def call_llm(msgs, samp, use_slot=True, mode="normal", solo=False, gear_num=None, use_breaker=True, grammar=None):
-    lane = "chat" if (mode == "normal" and use_slot) else "bg"
+    lane = "chat" if use_slot else "bg"
     raw_mt = samp.get("max_tokens")
     if use_breaker:
         max_tok = _resolve_output_budget(msgs, mode=mode, gear_num=gear_num, solo=solo, raw_max_tok=raw_mt)
     else:
         max_tok = int(raw_mt) if (raw_mt is not None and int(raw_mt) > 0) else None
+    _samp_think = (
+        samp.get("enable_thinking") if (mode == "normal" and not grammar)
+        else (True if (mode in ("sleep", "dream") and not grammar and samp.get("enable_thinking") is True) else False)
+    )
+    _samp_tb = samp.get("thinking_budget") if _samp_think else None
+    _samp_mat = samp.get("min_answer_tokens") if _samp_think else None
+    if _samp_think:
+        _tb_i = int(_samp_tb or 0)
+        _mat_i = int(_samp_mat or 0)
+        _min_needed = max(_tb_i + _mat_i + 128, 1152 if _tb_i > 32 else 512)
+        if max_tok is None or int(max_tok) < _min_needed:
+            max_tok = _min_needed
     if mode == "normal":
         temp = min(float(samp["temperature"]), 0.84)
     else:
@@ -2936,14 +3152,17 @@ def call_llm(msgs, samp, use_slot=True, mode="normal", solo=False, gear_num=None
     # Ver.9.1 全バックエンド統一: 通常会話は真のSYS:0文字、睡眠・夢・検証のみ日本語厳守を付与
     if msgs:
         msgs = [dict(m) for m in msgs]
-        if mode != "normal":
+        if mode != "normal" and not use_slot:
             _jp_guard = "\n【言語厳守】必ず自然な日本語のみで出力すること（簡体字・中国語・韓国語の混入は絶対禁止）。"
             if msgs[0].get("role") == "system":
                 msgs[0]["content"] = (msgs[0].get("content") or "") + _jp_guard
             else:
                 msgs.insert(0, {"role": "system", "content": _jp_guard.strip()})
 
-    pl = _build_chat_payload(msgs, temp=temp, top_p=float(samp["top_p"]), max_tok=max_tok, use_slot=use_slot, lane=lane, grammar=grammar)
+    pl = _build_chat_payload(
+        msgs, temp=temp, top_p=float(samp["top_p"]), max_tok=max_tok, use_slot=use_slot, lane=lane, grammar=grammar,
+        enable_thinking=_samp_think, thinking_budget=_samp_tb, min_answer_tokens=_samp_mat,
+    )
 
     _stream_env = os.environ.get("ENGINE_STREAM", "").strip()
     _use_stream = bool(use_breaker) and (not grammar) and (
@@ -2971,6 +3190,9 @@ def call_llm(msgs, samp, use_slot=True, mode="normal", solo=False, gear_num=None
             meta = dict(res.get("usage") or {})
             if isinstance(res.get("timings"), dict):
                 meta.update(res.get("timings"))
+        # ストリーム/非ストリーム共通で思考閉じタグ以前を除去
+        if "</think>" in txt:
+            txt = txt.split("</think>", 1)[1].strip()
         if _poll_cast:
             _h = _fetch_yasakani_health()
             if isinstance(_h, dict) and int(_h.get("cast_total", 0) or 0) > 0:
@@ -3031,24 +3253,15 @@ def _parse_gear_request(raw_text: str, ui_override: str = "auto"):
 
 
 def _select_thought_gear(clean_text: str, turn_mode: str, forced_gear, manual: bool):
-    if forced_gear == 1:
-        return 1, "手動指定(⚡爆速即応・検索省略)", True
-    if forced_gear == 2:
-        return 2, "手動指定(🧭標準1パス鏡)", True
-
-    t = (clean_text or "").strip()
-    is_repair = any(rx.search(t) for rx in ring0.B1_CORRECTION_GROUPS.values())
-    has_q = ("?" in t) or ("？" in t)
-    if (
-        (not is_repair)
-        and turn_mode != "tech"
-        and len(t) <= 45
-        and (not has_q)
-        and (turn_mode == "warm" or bool(_GEAR1_GREET_RE.search(t)))
-    ):
-        return 1, "自動判定: 短文・挨拶位相 → ⚡爆速即応(検索省略)", False
-
-    return 2, "自動判定: 標準1パス鏡（L0/L1凍結KV維持）", False
+    """思考ギヤ選択（純粋減算コア既定は1パス固定 / 拡張装着時は EXT へ委譲）"""
+    return EXT.select_gear(
+        clean_text,
+        turn_mode,
+        forced_gear,
+        manual,
+        greet_re=_GEAR1_GREET_RE,
+        ring0=ring0,
+    )
 
 
 # DEV_RECORDER_CONSOLE_V84
@@ -3097,8 +3310,7 @@ def _saccade_covers_question(question_text, saccade):
     q_syn = {w for w in extract_substantive_words(" ".join(syn_terms)) if w.lower() not in title_subjects} if syn_terms else set()
 
     src_parts = []
-    for k in ("left", "left2", "right"):
-        ch = saccade.get(k)
+    for ch in [saccade.get(k) for k in ("left", "left2", "right")] + list(saccade.get("extra_lefts") or []):
         if isinstance(ch, dict):
             src_parts.append(f"{ch.get('heading', '')} {ch.get('text', '')}")
     src_sub = extract_substantive_words(" ".join(src_parts))
@@ -3145,7 +3357,7 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     _ear_converted = False
     _ear_ms = 0.0
     _ear_note = "素通し"
-    if bool(work.get("mitsume_ear_enabled", True)) and MITSUME_EAR.available:
+    if bool(work.get("mitsume_ear_enabled", False)) and MITSUME_EAR.available:
         _ear_ctx = " ".join(str(h.get("display", h.get("content", ""))) for h in (work.get("history") or [])[-4:])[-120:]
         _ic_ear = get_identity_cfg(work)
         _ear_out, _ear_ms, _ear_converted = MITSUME_EAR.maybe_convert_user_input(
@@ -3170,6 +3382,9 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
             ev_items.append(f"[{saccade['left2']['heading']}] {saccade['left2']['text'][:160]}")
         if saccade.get("right"):
             ev_items.append(f"[{saccade['right']['heading']}] {saccade['right']['text'][:160]}")
+        for _ex in (saccade.get("extra_lefts") or []):
+            if isinstance(_ex, dict) and _ex.get("text"):
+                ev_items.append(f"{_ex.get('doc_title', '')} / {_ex.get('heading', '')}: {_ex.get('text', '')[:180]}")
         for ev in ev_items:
             if ev not in work["session_evidence"]:
                 work["session_evidence"].append(ev)
@@ -3202,6 +3417,7 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
                 "status": "quarantined",
                 "source_ref": f"user_utterance:T{work['turn_counter']}",
                 "recall_hits": 1,
+                "sleep_age": 0,
                 "quarantine_tag": f"exception_bypass:{_bypass_hit['matched_phrase']}",
             }, default_status="quarantined", default_source_ref=f"user_utterance:T{work['turn_counter']}", default_scope=_bypass_hit["scope"])
             _bp_item.update(_inspect_pending_conditions(_bp_item, state=work))
@@ -3214,18 +3430,20 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     _gov_rep = ring0.step_physical_governor(work, gear_num=_gear_num, b1_report=_min_b1, ask_loop_report=_ask_loop)
 
     _frozen_l01 = work.get("session_prefix_l0_l1")
+    work["user_memory"] = load_user_memory(work)
     if not isinstance(_frozen_l01, list) or not _frozen_l01:
         _l1_seated, _l1_staging, _total_unplaced = build_session_l1_sections(work, max_seated=6, max_staging=3)
         _frozen_l01 = ring0.build_genesis_l0_messages(
             work,
             l1_memory_lines=_l1_seated,
             include_mood_seed=True,
-            l1_staging_lines=_l1_staging,
+            l1_staging_lines=[],
             grey_layer_count=0,
         )
+        _frozen_l01 = EXT.refine_frozen_prefix(_frozen_l01, work, get_identity_cfg=get_identity_cfg)
         work["session_prefix_l0_l1"] = _frozen_l01
         work["last_grey_count"] = _total_unplaced
-        work["last_staging_sig"] = ring0.compute_staging_sig(work.get("pending_memories"))
+        work["last_staging_sig"] = ""
         work["staging_sync_event"] = ""
 
     _grey_edge_block = ""
@@ -3258,35 +3476,17 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         _hist_msgs_pre.append({"role": _h0["role"], "content": _hc0})
     _prefix_msgs_pre = list(_frozen_l01) + _fm_pre + _hist_msgs_pre
 
-    _auto_stance_on = (
-        (not _manual_override)
-        and (not bool(str(image_base64 or "").strip()))
-        and (_gear_num != 1)
-        and (ENGINE_BACKEND in ("llama_cpp", "yasakani"))
-        and (os.environ.get("ENGINE_AUTO_STANCE", "1").strip() != "0")
-        and bool(str(user_text or "").strip())
+    _stance_switched = EXT.pick_auto_stance(
+        work,
+        user_text=user_text,
+        image_base64=image_base64,
+        gear_num=_gear_num,
+        manual_override=_manual_override,
+        prev_stance_mode=_prev_stance_mode,
+        prefix_msgs_pre=_prefix_msgs_pre,
+        call_llm=call_llm,
+        ring0=ring0,
     )
-    _stance_switched = _manual_override
-    if _auto_stance_on:
-        try:
-            _pick_q = (user_text or "").strip()
-            _pick_msgs = _prefix_msgs_pre + [{"role": "user", "content": f"{_pick_q}\n\n{ring0.SELF_PICK_TAIL}"}]
-            _raw_pick, _ = call_llm(
-                _pick_msgs,
-                {"temperature": 0.0, "top_p": 1.0, "max_tokens": 4},
-                use_slot=True,
-                mode="normal",
-                solo=False,
-                gear_num=1,
-                use_breaker=False,
-                grammar=ring0.SELF_PICK_GRAMMAR,
-            )
-            _picked_mode = {"基準": "base", "探求": "explore", "発想": "ideate"}.get(str(_raw_pick or "").strip(), "")
-            if _picked_mode:
-                _stance_switched = (_picked_mode != _prev_stance_mode)
-                ring0.set_affection_mode(work, mode=_picked_mode)
-        except Exception as _pick_err:
-            print(f"[AUTO-STANCE] skip: {_pick_err}", flush=True)
 
     _mood_rt = ring0.resolve_style_breath_and_edge(
         work,
@@ -3296,12 +3496,18 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         turn_no=work["turn_counter"],
         advance_edge=True,
     )
-    _ephemeral_lens_block = ring0.build_ephemeral_lens_block(
+    _stance_mode_now, _ephemeral_lens_block = EXT.build_stance_lens(
         work,
-        mode=ring0.ensure_affection_state(work).get("mode", "base"),
-        switched=_stance_switched,
+        stance_switched=_stance_switched,
+        ring0=ring0,
     )
-    samp = calc_sampling(work["ans"], work, "normal")
+    samp = _apply_stance_sampling(calc_sampling(work["ans"], work, "normal"), _stance_mode_now)
+    if samp.get("enable_thinking"):
+        print(
+            f"[STANCE-THINK] mode={_stance_mode_now} temp={samp.get('temperature')} "
+            f"budget={samp.get('thinking_budget')} min_ans={samp.get('min_answer_tokens')}",
+            flush=True,
+        )
 
     _active_conflict, _conflict_followup = (None, False)
     _conflict_block = ""
@@ -3326,6 +3532,10 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
         (saccade.get(k) or {}).get("id")
         for k in ("left", "left2", "right")
         if isinstance(saccade.get(k), dict) and (saccade.get(k) or {}).get("id")
+    } | {
+        ex.get("id")
+        for ex in (saccade.get("extra_lefts") or [])
+        if isinstance(ex, dict) and ex.get("id")
     }
     _bookmark_block = ""
     if isinstance(_prev_bm, dict) and _gear_num != 1 and _prev_bm.get("id") not in _cur_sac_ids:
@@ -3359,15 +3569,23 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
     _ephemeral_sticky = bool(work.get("ephemeral_sticky_notes", False))
     _base_u_text = (user_text or "この画像を確認して。")
     _persistent_user_body = _base_u_text + _persistent_intero
-    _ephemeral_lead = _ephemeral_intero.lstrip("\n")
-    _live_user_content = f"{_ephemeral_lead}\n\n{_persistent_user_body}" if _ephemeral_lead else _persistent_user_body
-    _valve_text, _valve_delivery, _valve_requested, _sn_fired_cliff = build_ephemeral_valve(work, gear_num=_gear_num, has_gap_mirror=bool(_gap_mirror_block))
-    # Ver.10.7b: [視界の空白] と [今の質感:] を発話末尾へ隣接配置し、発火ターンのみ履歴から蒸発（平常時はKV完全一致）
-    _tail_blocks = [b for b in (_gap_mirror_block, _valve_text) if b]
-    _base_turn_body = _live_user_content + ("\n\n" + "\n\n".join(_tail_blocks) if _tail_blocks else "")
-    # Ver.10.9: 揮発レンズ(C/B/A)は推論送信の先頭のみに差し込み、履歴保存(_persist_user_body)からは完全に蒸発させる
-    _turn_text_body = f"{_ephemeral_lens_block}\n\n{_base_turn_body}" if _ephemeral_lens_block else _base_turn_body
-    _persist_user_body = _live_user_content
+    (
+        _live_user_content,
+        _turn_text_body,
+        _persist_user_body,
+        _valve_delivery,
+        _valve_requested,
+        _sn_fired_cliff,
+    ) = EXT.decorate_user_turn(
+        work,
+        persistent_user_body=_persistent_user_body,
+        ephemeral_intero=_ephemeral_intero,
+        ephemeral_lens_block=_ephemeral_lens_block,
+        gap_mirror_block=_gap_mirror_block,
+        gear_num=_gear_num,
+        get_identity_cfg=get_identity_cfg,
+        ring0=ring0,
+    )
 
     u_entry = {
         "role": "user",
@@ -3413,44 +3631,30 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
             saccade["right"].get("text", "") if saccade.get("right") else "",
             saccade["right"].get("heading", "") if saccade.get("right") else "",
             " ".join(work.get("pinned_anchors", [])),
-            " ".join((h.get("display") or h.get("content", "")) for h in (work.get("history") or [])[-6:]),
-            " ".join(get_long_term_memory_texts(limit=12)),
+            # userターンは前ターン注入資料を含むcontentを許可し、assistantターンは[内省:]混入を避けるためdisplay優先を維持
+            " ".join((h.get("content", "") if h.get("role") == "user" else (h.get("display") or h.get("content", ""))) for h in (work.get("history") or [])[-6:]),
             " ".join(_recalled_ltms or []),
             " ".join(_record_ltms or []),
             " ".join(_l1_vis_bkt),
             " ".join(work.get("questions", [])[-5:]),
             " ".join(_rel_q_bkt),
         ]
-        if (not _has_image) and _gear_num != 1:
-            _ic_th = get_identity_cfg(work)
-            _throat_hits = ring0.find_throat_ungrounded_claims(
-                reply,
-                "\n".join(allowed_parts),
-                ignore_names=(_ic_th.get("ai_name", ""), _ic_th.get("user_call", ""), _ic_th.get("ai_first_person", "")),
-            )
-            if _throat_hits:
-                # Ver.10.8c: Pass1下書きと嘘単語は破棄し、青の口閉じ単独＋物理冷却で1回だけ言い直す（7B用PURE_GAPは減算撤去）
-                _p2_valve = ring0.build_ring3_valve_block(["ぴしっと青く口が閉じる"], gear_num=_gear_num)
-                _p2_body = f"{_live_user_content}\n\n{_p2_valve}"
-                _p2_samp = dict(samp) if isinstance(samp, dict) else samp
-                if isinstance(_p2_samp, dict):
-                    if "temperature" in _p2_samp:
-                        _p2_samp["temperature"] = min(float(_p2_samp["temperature"]), 0.15)
-                    if "top_p" in _p2_samp:
-                        _p2_samp["top_p"] = min(float(_p2_samp["top_p"]), 0.80)
-                reply, tm = call_llm(
-                    _prefix_msgs + [{"role": "user", "content": _p2_body}],
-                    _p2_samp,
-                    use_slot=True,
-                    mode="normal",
-                    solo=False,
-                    gear_num=_gear_num,
-                )
-                _valve_delivery = "texture_cue"
-                _valve_requested = "ぴしっと青く口が閉じる"
-                if isinstance(tm, dict):
-                    tm["throat_shutter"] = True
-                    tm["throat_hits"] = _throat_hits[:3]
+        reply, tm, _valve_delivery, _valve_requested = EXT.apply_throat_shutter(
+            work,
+            reply=reply,
+            tm=tm,
+            allowed_parts=allowed_parts,
+            has_image=_has_image,
+            gear_num=_gear_num,
+            prefix_msgs=_prefix_msgs,
+            live_user_content=_live_user_content,
+            samp=samp,
+            valve_delivery=_valve_delivery,
+            valve_requested=_valve_requested,
+            get_identity_cfg=get_identity_cfg,
+            call_llm=call_llm,
+            ring0=ring0,
+        )
 
     # Ver.10.3: 今回初めて全文投入された資料チャンクIDを既読ポインタへ記録（履歴ターン番号 _tn + 1）
     if _append_only and (not _ephemeral_sticky) and (not _has_image) and saccade.get("left"):
@@ -3519,7 +3723,7 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
             prev_ai_txt = str(_ph.get("display", _ph.get("content", ""))).strip()
             break
     _l0_a0_txt = str(_frozen_l01[1].get("content", "")) if (isinstance(_frozen_l01, list) and len(_frozen_l01) >= 2 and isinstance(_frozen_l01[1], dict)) else ""
-    _b1_pr = ring0.evaluate_unified_b1_post(work, reply_no_qtag, prev_ai_text=prev_ai_txt, had_saccade=had_saccade, drift_terms=drift_terms, l0_text=_l0_a0_txt)
+    _b1_pr = ring0.evaluate_unified_b1_post(work, reply_no_qtag, prev_ai_text=prev_ai_txt, had_saccade=had_saccade, drift_terms=drift_terms, l0_text=_l0_a0_txt, turn_mode=_cur_mode)
     ns = calc_sampling(work["ans"], work, "normal")
 
     # 持ち帰り疑問の自動消化（口語否定ガード＋サッカード原文語照合）
@@ -3579,6 +3783,7 @@ def _execute_chat_on_work(work, user_text, gear_override="auto", image_base64=""
                             "verified": "resolved",
                             "scope": ("user" if _is_hl_q else "base"),
                             "status": "quarantined",
+                            "sleep_age": 0,
                             "source_ref": _q_sref,
                         }, default_status="quarantined", default_source_ref=_q_sref, default_scope=("user" if _is_hl_q else "base"))
                         _q_item.update(_inspect_pending_conditions(_q_item, state=work))
@@ -3927,9 +4132,16 @@ def handle_sleep_dream():
             base_epoch = _SESSION_EPOCH
             base_snapshot = json.loads(json.dumps(STATE, ensure_ascii=False))
             work = json.loads(json.dumps(base_snapshot, ensure_ascii=False))
-        res_payload, should_purge_temp = _execute_sleep_dream_on_work(work)
+        res_payload, should_purge_temp, _promoted_items = _execute_sleep_dream_on_work(work)
         with STATE_LOCK:
             if _commit_work_state_safe(STATE, work, base_snapshot=base_snapshot, base_rev=base_rev, base_epoch=base_epoch):
+                # セッションエポック検証通過後のみLTMをディスクへ確定書き込み（睡眠中リセット時の汚染ゼロ保証）
+                for _pi in (_promoted_items or []):
+                    append_long_term_memories(
+                        [_pi["text"]],
+                        source_session=_pi.get("source_session"),
+                        meta_overrides=_pi,
+                    )
                 save_state(STATE)
                 if should_purge_temp:
                     purge_temp_doc_store()
@@ -3961,7 +4173,7 @@ def _hippo_text_match(a, b):
     return jac >= 0.45
 
 
-def _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, promote_fn=None):
+def _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, promote_fn=None, defer_disk_write=False):
     """
     Ver.10.9e 海馬裏バッファ自動選別:
       - [CLAIM]/[COND] 生タグのクリーニング
@@ -3984,7 +4196,25 @@ def _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, promot
     refreshed_ptrs = set()
     merged = list(old_items)
 
-    # 1) 今回抽出された新候補が既存バッファと一致したら重複追加せず反復カウント+1
+    def _is_explicit_keep(item):
+        qt = str(item.get("quarantine_tag") or "")
+        src = str(item.get("source") or "")
+        return qt.startswith("exception_bypass:") or src == "片肺メモ確定"
+
+    def _is_trusted_auto_promote(item):
+        # 手動承認UI撤去(Ver.10.9e)後の出口統一: ユーザー明示保存・片肺確定・3重ゲート通過済み(verified=="resolved")は
+        # すでに人間明示またはCPU検証済みのため初回睡眠で正式昇格対象とする（NREM雑談抽出・一時資料退避は反復待機を維持）
+        return _is_explicit_keep(item) or str(item.get("verified") or "") == "resolved"
+
+    def _clean_bypass_note(item):
+        old_cond = "ユーザー明示指定（手動✓承認まで検疫保留）"
+        if str(item.get("condition") or "") == old_cond:
+            item["condition"] = "ユーザー明示指定"
+        txt = str(item.get("text") or "")
+        if old_cond in txt:
+            item["text"] = txt.replace(old_cond, "ユーザー明示指定")
+
+    # 1) 今回抽出された新候補が既存バッファと一致したら重複追加せず、前セッション待機分だけ反復カウント+1
     for np in new_items:
         n_key = np.get("claim") or np.get("text") or ""
         matched_old = None
@@ -3994,7 +4224,8 @@ def _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, promot
                 matched_old = op
                 break
         if matched_old is not None:
-            matched_old["seen_sessions"] = int(matched_old.get("seen_sessions", 1) or 1) + 1
+            if int(matched_old.get("sleep_age", 0) or 0) >= 1:
+                matched_old["seen_sessions"] = int(matched_old.get("seen_sessions", 1) or 1) + 1
             refreshed_ptrs.add(id(matched_old))
             if np.get("dream_audit"):
                 matched_old["dream_audit"] = np["dream_audit"]
@@ -4004,7 +4235,7 @@ def _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, promot
             np.setdefault("seen_sessions", 1)
             merged.append(np)
 
-    # 2) sl_out 本文側で既存バッファと同一話題が再抽出されていた場合も反復カウント+1
+    # 2) sl_out 本文側で前セッション待機分と同一話題が再抽出されていた場合のみ反復カウント+1
     sl_cands = []
     for ln in (sl_out or "").splitlines():
         raw_nb = re.sub(r"^[\-\*・•\d\.\)）\s]+", "", ln.strip()).strip()
@@ -4017,6 +4248,8 @@ def _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, promot
     for op in old_items:
         if id(op) in refreshed_ptrs:
             continue
+        if int(op.get("sleep_age", 0) or 0) < 1:
+            continue
         o_key = op.get("claim") or op.get("text") or ""
         if any(_hippo_text_match(o_key, sc) for sc in sl_cands):
             op["seen_sessions"] = int(op.get("seen_sessions", 1) or 1) + 1
@@ -4024,13 +4257,20 @@ def _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, promot
 
     anchors = [str(a).strip() for a in (work.get("pinned_anchors") or []) if str(a).strip()]
 
-    def _default_promote(item):
-        ring0.transition_status(item, "promoted", manual_approved=True, reason="hippocampus_auto_promote")
-        append_long_term_memories(
-            [item["text"]],
-            source_session=item.get("source_session"),
-            meta_overrides=item,
-        )
+    promoted_items = []
+
+    def _default_promote(item, reason="hippocampus_auto_promote"):
+        _clean_bypass_note(item)
+        ring0.transition_status(item, "promoted", auto_promoted=True, reason=reason)
+        if defer_disk_write:
+            # STATE_LOCKのコミット確定後にディスクへ書き出す（睡眠中断・リセット時のディスク無傷保証）
+            promoted_items.append(item)
+        else:
+            append_long_term_memories(
+                [item["text"]],
+                source_session=item.get("source_session"),
+                meta_overrides=item,
+            )
 
     do_promote = promote_fn if callable(promote_fn) else _default_promote
 
@@ -4047,44 +4287,61 @@ def _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, promot
 
         da = p.get("dream_audit") if isinstance(p.get("dream_audit"), dict) else {}
         da_status = str(da.get("status") or "").strip()
+        da_is_ok = da_status in ring0.DREAM_AUDIT_OK_STATUSES
         anchor_hit = any(_hippo_text_match(p_key, a) for a in anchors)
+        is_explicit_keep = _is_explicit_keep(p)
+        is_trusted_auto = _is_trusted_auto_promote(p)
+        p["trust_tier"] = "trusted_auto" if is_trusted_auto else "repeat_wait"
         seen_n = int(p.get("seen_sessions", 1) or 1)
+        raw_age = int(p.get("sleep_age", 0) or 0)
         is_fresh = (id(p) in added_ptrs) or (id(p) in refreshed_ptrs)
-        age = 1 if is_fresh else (int(p.get("sleep_age", 1) or 1) + 1)
+        age = 1 if (is_fresh or raw_age == 0) else (raw_age + 1)
 
         p["seen_sessions"] = seen_n
         p["sleep_age"] = age
         p["last_hippo_at"] = now_iso
 
         # A) REM検算NG（膨らませ注意等）はアンカー一致がない限り即時揮発
-        if da_status and da_status != "seated_ok" and not anchor_hit:
+        if da_status and (not da_is_ok) and not anchor_hit:
             evap_rem_cnt += 1
             continue
 
-        # B) 反復出現(2セッション以上) または 共有メモ一致 は長期記憶へ自動昇格
-        if (anchor_hit or seen_n >= 2) and (da_status in ("", "seated_ok")):
+        # B) 信頼昇格対象(明示保存/片肺確定/3重ゲート通過)はREM検算NGでなければ初回睡眠で正式昇格。
+        #    通常のNREM雑談抽出・一時資料退避は従来どおり「反復出現(>=2)またはアンカー一致＋REM検算OK」を要求。
+        _promote_trusted = is_trusted_auto and ((not da_status) or da_is_ok)
+        _promote_repeat = (anchor_hit or seen_n >= 2) and da_is_ok
+        if _promote_trusted or _promote_repeat:
             try:
-                do_promote(p)
+                if callable(promote_fn):
+                    do_promote(p)
+                else:
+                    do_promote(p, reason=("hippocampus_trusted_promote" if _promote_trusted else "hippocampus_auto_promote"))
                 promoted_cnt += 1
                 continue
             except Exception:
                 pass
 
-        # C) 1回限りの話題・勘違いは2回目の睡眠で自然揮発
-        if age >= 2:
+        # C) 1回限りの話題・勘違いは2回目の睡眠で自然揮発（明示保存は待機型なら保護）
+        if age >= 2 and not is_explicit_keep:
             evap_ttl_cnt += 1
             continue
 
         # D) 次のセッションまで裏バッファで静かに待機
         survivors.append(p)
 
-    work["pending_memories"] = survivors[-6:]
+    # pending候補はweight="unknown"が多いため、明示保存/core/heavyを優先保護しつつ通常候補を間引いて6件(保護過多時は最大12件)へ収める
+    _prot_s = [p for p in survivors if _is_explicit_keep(p) or bool(p.get("is_core")) or p.get("weight") == "heavy"]
+    _norm_s = [p for p in survivors if not (_is_explicit_keep(p) or bool(p.get("is_core")) or p.get("weight") == "heavy")]
+    _room = max(0, 6 - len(_prot_s))
+    _keep_ids = {id(p) for p in _prot_s[-12:]} | ({id(p) for p in _norm_s[-_room:]} if _room > 0 else set())
+    work["pending_memories"] = [p for p in survivors if id(p) in _keep_ids]
     return {
         "promoted": promoted_cnt,
         "evaporated": evap_rem_cnt + evap_ttl_cnt,
         "evap_rem": evap_rem_cnt,
         "evap_ttl": evap_ttl_cnt,
         "retained": len(work["pending_memories"]),
+        "promoted_items": promoted_items,
     }
 
 
@@ -4109,27 +4366,11 @@ def _execute_sleep_dream_on_work(work):
         nrem_material_parts.append("【海馬保留チャンク（参考）】\n" + glymph_wash["retained_block"])
     nrem_material = "\n\n".join(nrem_material_parts) or "（今日の確認済み材料はありません）"
 
-    sl_out, _ = call_llm(
-        [
-            {
-                "role": "system",
-                "content": (
-                    "あなたは睡眠（NREM）の記憶整理プロセスです（2スロット減算仕様）。"
-                    "引用文や長い説明は書かず、確認できた事実・合意事項だけを最大2件、"
-                    "必ず以下の2行ペア形式で出力してください（前置き・JSON禁止）。\n"
-                    "CLAIM: 結論1行（50文字前後）\n"
-                    "COND: 成立条件・対象・数値前提・限定語1行（省略不可）\n"
-                    "未確認の推測をやむを得ず残す場合のみ CLAIM の先頭に「[推測] 」を付けてください。"
-                ),
-            },
-            {
-                "role": "user",
-                "content": "以下の確認済み材料から、翌朝の仮置きカードへ出す候補を最大2件、CLAIM/CONDの2行形式で抽出してください。\n\n" + nrem_material,
-            },
-        ],
-        calc_sampling(work["ans"], work, "sleep"),
-        use_slot=False,
-        mode="sleep",
+    sl_out = EXT.run_nrem_sleep(
+        work,
+        nrem_material=nrem_material,
+        call_llm=call_llm,
+        calc_sampling=calc_sampling,
     )
 
     ltm_entries = load_long_term_memory()
@@ -4188,11 +4429,29 @@ def _execute_sleep_dream_on_work(work):
         item.update(_inspect_pending_conditions(item, state=work))
         work["pending_memories"].append(item)
         added_pending.append(item)
+    # 一時資料からの退避候補もその夜のREM検算とsleep_age更新に通すため、audit_targets構築前に検疫する
+    temp_quarantined = _quarantine_temp_docs_to_pending(work, existing_all, today_str, now_iso)
+    if temp_quarantined:
+        added_pending.extend(temp_quarantined)
     _cap_pending_memories(work, max_items=12)
 
-    audit_targets = list(added_pending)
-    seen_aid = {p.get("id") for p in audit_targets}
+    # その夜すぐ正式昇格する trusted_auto（明示保存/片肺確定/3重ゲート通過済み）の未検算候補を最優先でREM検算4枠へ入れる
+    def _is_trusted_audit_prio(item):
+        if not isinstance(item, dict):
+            return False
+        qt = str(item.get("quarantine_tag") or "")
+        src = str(item.get("source") or "")
+        return qt.startswith("exception_bypass:") or src == "片肺メモ確定" or str(item.get("verified") or "") == "resolved"
+
+    audit_targets = []
+    seen_aid = set()
     for p in reversed(work.get("pending_memories") or []):
+        if len(audit_targets) >= 4:
+            break
+        if _is_trusted_audit_prio(p) and p.get("id") not in seen_aid and not p.get("dream_audit"):
+            audit_targets.append(p)
+            seen_aid.add(p.get("id"))
+    for p in list(added_pending) + list(reversed(work.get("pending_memories") or [])):
         if len(audit_targets) >= 4:
             break
         if isinstance(p, dict) and p.get("id") not in seen_aid and not p.get("dream_audit"):
@@ -4221,53 +4480,22 @@ def _execute_sleep_dream_on_work(work):
         if crosscheck_hits else ""
     )
 
-    dr_out, _ = call_llm(
-        [
-            {
-                "role": "system",
-                "content": (
-                    "穏やかな夢（REM）として記憶と未消化のトゲ・夜間クロス照合を整理します。"
-                    "英語資料の抜粋が含まれていても、夢の情景と疑問は自然な日本語で表現してください。"
-                    "すでに解消済みの疑問と同じ内容・同趣旨の問いは再生成せず、別の切り口の新しい疑問を1つだけ作ってください。"
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    "長期記録の輪郭:\n"
-                    + "\n".join(f"- {m}" for m in recent_ltm_texts)
-                    + pending_block
-                    + resolved_block
-                    + thorn_block
-                    + cross_block
-                    + "\n\n1) 短い夢の情景（3〜4行）\n"
-                    "2) 未検算の仮記憶候補（#1, #2...）は原文抜粋と比べ、1行ずつ「#1 膨らませ：短い理由」のように添えてください（判定：OK／丸め込み／膨らませ）。\n"
-                    "3) 小さな疑問（解消済み疑問と重複しない新しい視点、夜間クロス照合や未消化のトゲがあればその確認視点を優先）を1つ、最後に必ず「疑問: ○○」の形式で書いてください。"
-                ),
-            },
-        ],
-        calc_sampling(work["ans"], work, "dream"),
-        use_slot=False,
-        mode="dream",
+    dr_out = EXT.run_rem_dream(
+        work,
+        recent_ltm_texts=recent_ltm_texts,
+        pending_block=pending_block,
+        resolved_block=resolved_block,
+        thorn_block=thorn_block,
+        cross_block=cross_block,
+        audit_targets=audit_targets,
+        now_iso=now_iso,
+        call_llm=call_llm,
+        calc_sampling=calc_sampling,
+        ring0=ring0,
     )
-    dream_audits = ring0.parse_rem_dream_audit(dr_out)
-    for da in dream_audits:
-        p_idx = da["index_1"] - 1
-        if 0 <= p_idx < len(audit_targets):
-            target_p = audit_targets[p_idx]
-            target_p["dream_audit"] = {
-                "status": da["status"],
-                "label": da["label"],
-                "note": da["note"],
-                "at": now_iso,
-            }
-            if da["status"] != "seated_ok":
-                target_p["cond_status"] = "needs_condition"
-                target_p["cond_note"] = f"🌙夢検算({da['label']}): {da['note']}"
-            else:
-                target_p["cond_note"] = f"{target_p.get('cond_note', '')} / 🌙夢検算OK".strip(" /")
 
-    _hippo_rep = _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso)
+    _hippo_rep = _consolidate_hippocampus_buffer(work, added_pending, sl_out, now_iso, defer_disk_write=True)
+    _promoted_for_commit = _hippo_rep.get("promoted_items") or []
     ltm_entries = load_long_term_memory()
 
     qm = re.search(r"疑問[:：]\s*(.+)", dr_out)
@@ -4296,9 +4524,6 @@ def _execute_sleep_dream_on_work(work):
         "synonym_used": [], "english_source_mode": False,
     }
 
-    temp_quarantined = _quarantine_temp_docs_to_pending(work, existing_all, today_str, now_iso)
-    if temp_quarantined:
-        added_pending.extend(temp_quarantined)
     temp_count_before_purge = len(load_temp_doc_store().get("docs", []))
 
     work["ans"] = {"fatigue": 0.05}
@@ -4313,10 +4538,10 @@ def _execute_sleep_dream_on_work(work):
     ring0.reset_mood_edge_runtime(work, reset_mode_to_default=True)
     _gov_sleep_note = ring0.run_governor_sleep_reset(work)
     _rel_sleep_note = ring0.reset_self_name_on_sleep(work)
-    if ENGINE_BACKEND == "llama_cpp" and LLAMA_ID_SLOT is not None:
+    if ENGINE_BACKEND == "llama_cpp" and LLAMA_CHAT_SLOT is not None:
         try:
             with acquire_llm_slot(lane="chat"):
-                post_json(f"{LLAMA_URL}/slots/{LLAMA_ID_SLOT}?action=erase", {})
+                post_json(f"{LLAMA_URL}/slots/{LLAMA_CHAT_SLOT}?action=erase", {})
         except Exception:
             pass
 
@@ -4325,7 +4550,8 @@ def _execute_sleep_dream_on_work(work):
     tq_note = f" / 一時知識検疫:+{len(temp_quarantined)}件" if temp_quarantined else ""
     purge_note = f" / 一時資料パージ:{temp_count_before_purge}件{tq_note}" if (temp_count_before_purge or temp_quarantined) else ""
     wash_note = f" / 海馬洗浄:通過{glymph_wash['summary']['promoted']}・保留{glymph_wash['summary']['retained']}・廃棄{glymph_wash['summary']['washed']}" if glymph_wash["total"] else ""
-    pending_status = f"海馬整理: 自動昇格+{_hippo_rep['promoted']}件・揮発{_hippo_rep['evaporated']}件（裏保持{len(work['pending_memories'])}件 / 正式記録{len(ltm_entries)}件{cross_note}{purge_note}{wash_note}）"
+    _ltm_after_cnt = len(ltm_entries) + len(_promoted_for_commit)
+    pending_status = f"海馬整理: 自動昇格+{_hippo_rep['promoted']}件・揮発{_hippo_rep['evaporated']}件（裏保持{len(work['pending_memories'])}件 / 正式記録{_ltm_after_cnt}件{cross_note}{purge_note}{wash_note}）"
     work["last_meta"] = {
         "temperature": samp["temperature"],
         "top_p": samp["top_p"],
@@ -4348,7 +4574,7 @@ def _execute_sleep_dream_on_work(work):
         "glymphatic_wash": glymph_wash["summary"],
         "crosscheck_hits": crosscheck_hits,
         "dream": dr_out,
-    }, (temp_count_before_purge > 0)
+    }, (temp_count_before_purge > 0), _promoted_for_commit
 
 
 # ==============================================================================
@@ -4410,7 +4636,7 @@ class Handler(BaseHTTPRequestHandler):
                     "fatigue": (STATE.get("ans") or {}).get("fatigue", 0.05),
                     "drift": (STATE.get("pivots") or {}).get("drift", DRIFT_HOME),
                     "clarity_lightness": ring0.compute_morning_clarity_and_lightness(STATE, load_long_term_memory()),
-                    "mitsume_ear": bool(STATE.get("mitsume_ear_enabled", True)),
+                    "mitsume_ear": bool(STATE.get("mitsume_ear_enabled", False)),
                     "append_only": bool(STATE.get("daytime_append_only", True)),
                     "ephemeral_sticky": bool(STATE.get("ephemeral_sticky_notes", False)),
                     "love_form": ring0.ensure_affection_state(STATE)["love_form"],
@@ -4546,6 +4772,15 @@ class Handler(BaseHTTPRequestHandler):
                 "completed_at": datetime.now().isoformat(timespec="seconds"),
             })
             ring0.set_affection_mode(STATE, love_form=_lf)
+            _cur_um = load_user_memory(STATE)
+            _cur_act = list(_cur_um.get("active") or [])
+            _cur_fl = str((_cur_act[-1] if _cur_act else {}).get("floor") or ring0.LOVE_FLOOR_PROFILES[_lf]["phrase"])
+            _cur_ds = str((_cur_act[-1] if _cur_act else {}).get("distance") or "")
+            if _cur_act:
+                _cur_act[-1].update({"ai_name": _an, "user_call": _uc, "floor": _cur_fl, "distance": _cur_ds, "updated_at": datetime.now().isoformat(timespec="seconds")})
+            else:
+                _cur_act.append({"gen": 1, "ai_name": _an, "user_call": _uc, "floor": _cur_fl, "distance": _cur_ds, "updated_at": datetime.now().isoformat(timespec="seconds")})
+            STATE["user_memory"] = save_user_memory({"active": _cur_act, "archive": _cur_um.get("archive") or []})
             _SESSION_EPOCH += 1
             STATE["session_prefix_l0_l1"] = []
             STATE["seen_chunk_turns"] = {}
@@ -4559,6 +4794,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/mitsume/toggle":
             _en = bool(body.get("enabled", True))
             STATE["mitsume_ear_enabled"] = _en
+            if _en:
+                MITSUME_EAR.ensure_loaded()
             save_state(STATE)
             self.send_json({"ok": True, "message": f"耳の小脳（mitsume_ggml.dll）を {'ON' if _en else 'OFF'} に切り替えました", "state": get_ui_state_payload(STATE)})
         elif self.path == "/api/daytime_append/toggle":
@@ -4577,6 +4814,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "message": f"消える付箋レーンを {'ON（一時資料・しおりを履歴から蒸発）' if _en else 'OFF（既定・KV優先）'} に切り替えました", "state": get_ui_state_payload(STATE)})
         elif self.path == "/api/memory/conflict/resolve":
             self.send_json(resolve_memory_conflict(old_id=body.get("old_id"), new_id=body.get("new_id"), decision=body.get("decision"), user_note=body.get("user_note", ""), user_confirmed=bool(body.get("user_confirmed", False))))
+        elif self.path == "/api/user_memory/save":
+            self.send_json(save_user_memory_generation(
+                ai_name=body.get("ai_name"),
+                user_call=body.get("user_call"),
+                floor=body.get("floor"),
+                distance=body.get("distance"),
+                mode=str(body.get("mode", "shift") or "shift").strip().lower(),
+            ))
+        elif self.path == "/api/user_memory/delete":
+            self.send_json(delete_user_memory_generation(
+                gen_no=body.get("gen"),
+                clear_all=bool(body.get("clear_all", False)),
+            ))
         elif self.path == "/api/memory/delete":
             self.send_json(delete_long_term_memory(index=body.get("index"), text=body.get("text"), clear_all=bool(body.get("clear_all", False)), mem_id=body.get("id"), user_confirmed=bool(body.get("user_confirmed", True))))
         elif self.path == "/api/questions/delete":
@@ -4601,6 +4851,9 @@ if __name__ == "__main__":
     _sanc_lbl = f"聖域2枠分離(chat=slot{LLAMA_CHAT_SLOT}/bg=slot{LLAMA_BG_SLOT})" if (SANCTUARY_ACTIVE and ENGINE_BACKEND == "llama_cpp") else ("聖域2レーン並列" if SANCTUARY_ACTIVE else "単一枠直列")
     print(f"Subtractive Cognitive OS (Ver.10.9) を起動しました: http://127.0.0.1:{APP_PORT}")
     print(f"推論バックエンド: {ENGINE_BACKEND} ({LLAMA_URL}) / 並列:{ENGINE_PARALLEL_SLOTS} [{_sanc_lbl}] / CTX安全弁上限:{ENGINE_MAX_CTX}")
+    print(f"ユーザー記憶パス: {USER_MEM_PATH}")
+    print(f"状態ファイルパス: {STATE_PATH}")
+    print(f"OS動作モード: {EXT.label}")
     print(f"PDF抽出エンジン: {be}")
     if MITSUME_EAR.available:
         print(f"耳の小脳(Mitsume): {MITSUME_EAR.status_note}")
